@@ -324,9 +324,9 @@ internal object TelegramRichTextChunks {
 
         /** 由解析器识别完整、折叠和快捷引用，保留标签的转义及跨行原文。 */
         private fun referenceLabels(fragment: String): Set<String> = buildSet {
-            val builder = Parser.builder().linkProcessor { info, _, _ ->
+            val builder = Parser.builder().linkProcessor { info, scanner, _ ->
                 if (info.destination() == null) {
-                    val label = info.label()?.takeIf { it.isNotEmpty() } ?: info.text()
+                    val label = info.label()?.takeIf { it.isNotEmpty() } ?: info.text(scanner)
                     add(normalizeLabel(label))
                 }
                 LinkResult.none()
