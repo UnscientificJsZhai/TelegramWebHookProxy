@@ -371,6 +371,7 @@ private val AI_SETTINGS_FIELDS = setOf(
     "openAiApiKey",
     "openAiBaseUrl",
     "openAiFastMode",
+    "openAiTranscriptionModel",
     "selectedModel",
     "agentEnabled",
     "agentChatId",
@@ -467,8 +468,15 @@ private suspend fun ApplicationCall.handleFullSettingsUpdate(
         replacesHistoricalInvalidMcpServers = true,
         replacesHistoricalInvalidOpenAiBaseUrl = true,
         replacesHistoricalInvalidHttpToolSettings = true,
-    ) { current -> if (request.containsKey("accessControl")) settings else settings.copy(accessControl = current.accessControl) }
-        ?: return
+    ) { current ->
+        val ai = settings.ai
+        val keepTranscriptionModel = ai != null && current.ai != null &&
+                (request["ai"] as? JsonObject)?.containsKey("openAiTranscriptionModel") == false
+        settings.copy(
+            ai = if (keepTranscriptionModel) ai.copy(openAiTranscriptionModel = current.ai.openAiTranscriptionModel) else ai,
+            accessControl = if ("accessControl" in request) settings.accessControl else current.accessControl,
+        )
+    } ?: return
     respondSettingsUpdate(update, settingsChangeCoordinator)
 }
 
@@ -591,8 +599,7 @@ private fun JsonObject.validateCompleteProxySettings() {
 }
 
 private fun JsonObject.validateCompleteAiSettings() {
-    // 旧客户端的完整设置可以省略 Fast 模式，由 AISettings 的默认值补齐。
-    require(keys.containsAll(AI_SETTINGS_FIELDS - "openAiFastMode"))
+    require(keys.containsAll(AI_SETTINGS_FIELDS - setOf("openAiFastMode", "openAiTranscriptionModel")))
     getValue("httpToolSettings").requireJsonObject().requireExactKeys(HTTP_TOOL_SETTINGS_FIELDS)
     validateAiSettingsFields()
 }
@@ -637,6 +644,7 @@ private fun JsonObject.validateAiSettingsFields() {
             "openAiFastMode" -> require(
                 value is JsonPrimitive && !value.isString && value.content.toBooleanStrictOrNull() != null
             )
+            "openAiTranscriptionModel" -> require(value is JsonPrimitive && value.isString)
             "mcpServers" -> value.requireJsonArray().forEach { it.requireJsonObject().validateCompleteMcpServer() }
             "httpToolSettings" -> value.requireJsonObject().validateHttpToolSettingsPatch()
             else -> value.requireNonNullJsonValue()

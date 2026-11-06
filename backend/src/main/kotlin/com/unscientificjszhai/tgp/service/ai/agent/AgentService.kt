@@ -69,8 +69,8 @@ internal const val MAX_AGENT_TURN_RESERVATION_BYTES = 4 * 1024 * 1024
 internal const val MAX_AGENT_TEXT_BYTES = 64 * 1024
 internal const val MAX_AGENT_INLINE_MEDIA_BYTES = 2 * 1024 * 1024
 
-/** Telegram OGG 语音在提交转写前允许的最大字节数。 */
-const val MAX_AUDIO_TRANSCRIPTION_BYTES = 24 * 1024 * 1024
+/** 语音直传和转写共用 Telegram 入口的限制。 */
+const val MAX_AUDIO_TRANSCRIPTION_BYTES = MAX_AGENT_INLINE_MEDIA_BYTES
 
 internal class ToolCallLimitExceededException : IllegalStateException(
     "工具调用轮次超过上限（$MAX_TOOL_CALL_ROUNDS 轮）。",
@@ -239,9 +239,8 @@ abstract class AgentService {
      * @param text 可选的配文或指令内容；为 `null` 时仅发送 [mediaData]。
      * @param mediaData 要发送的媒体数据列表；可为空，元素的 MIME 类型必须与具体实现支持的格式匹配。
      * @return AI 的回复文本；未生成可返回内容时返回空字符串。
-     * @throws AudioTranscriptionTooLargeException 当 OpenAI 实现收到超过 [MAX_AUDIO_TRANSCRIPTION_BYTES] 的 OGG
-     * 语音时，在上传前抛出。
-     * @throws AudioTranscriptionFailedException 当 OpenAI OGG 语音转写失败或返回空文本时抛出。
+     * @throws AudioTranscriptionTooLargeException OpenAI 语音超过 [MAX_AUDIO_TRANSCRIPTION_BYTES] 时，在直传前抛出。
+     * @throws AudioTranscriptionFailedException 当 OpenAI 语音回退转写失败或返回空文本时抛出。
      * @throws AgentTurnFailedException 当实现无法完成本次回合且未提交其会话历史时抛出。
      * @throws IllegalStateException 当服务已关闭或当前会话不可用，且具体实现选择以异常报告时抛出。
      * @throws Exception 当具体实现以其自身语义报告失败时抛出。

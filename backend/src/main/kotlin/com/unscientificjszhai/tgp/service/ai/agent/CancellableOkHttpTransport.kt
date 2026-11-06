@@ -2,9 +2,11 @@ package com.unscientificjszhai.tgp.service.ai.agent
 
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.*
+import okio.AsyncTimeout
 import okio.Buffer
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -27,11 +29,12 @@ internal class CancellableOkHttpTransport(
      * 执行一个原生可取消的 HTTP 请求。
      *
      * @param request 要执行的完整 OkHttp 请求。
-     * @return 响应状态、响应头和成功响应的受限正文；非成功响应正文为空且永不读取。调用方无需也不能再关闭响应体。
+     * @param inspectAudioRejection 仅首次携带本条语音的聊天请求开启；400/422 仅读取短前缀用于分类。
+     * @return 响应状态、响应头和成功响应的受限正文；非成功响应不返回正文。
      * @throws IllegalStateException 当传输层已经关闭时抛出。
      * @throws IOException 当请求被取消、连接失败或读取响应失败时抛出。
      */
-    suspend fun execute(request: Request): HttpResult = suspendCancellableCoroutine { continuation ->
+    suspend fun execute(request: Request, inspectAudioRejection: Boolean = false): HttpResult = suspendCancellableCoroutine { continuation ->
         val call = client.newCall(request)
         val accepted = synchronized(lifecycleLock) { !closed && activeCalls.add(call) }
         if (!accepted) {
@@ -60,14 +63,14 @@ internal class CancellableOkHttpTransport(
                         val result = HttpResult(
                             statusCode = it.code,
                             headers = it.headers.toMultimap(),
-                            // Error bodies are never needed for recovery decisions and may be attacker-controlled or
-                            // arbitrarily large. Preserve the already-known status/headers without reading or storing
-                            // the body so providers can still classify 401/429/5xx and Retry-After exactly.
                             body = if (it.isSuccessful) {
                                 it.body.readUtf8AtMost(MAX_RAW_RESPONSE_BYTES)
                             } else {
                                 ""
                             },
+                            audioRejection = if (inspectAudioRejection && (it.code == 400 || it.code == 422)) {
+                                it.body.readAudioRejection(call)
+                            } else null,
                         )
                         if (continuation.isActive) {
                             continuation.resume(result)
@@ -105,6 +108,33 @@ internal class CancellableOkHttpTransport(
 
 internal const val MAX_RAW_RESPONSE_BYTES = 1024 * 1024
 
+/** 已收到拒绝状态；诊断预算用完时按已读前缀分类。真实的 I/O 异常与协程取消仍向上传播。 */
+private fun ResponseBody.readAudioRejection(call: Call): OpenAIAudioRejection {
+    val limit = 4096L
+    val deadline = object : AsyncTimeout() {
+        override fun timedOut() = call.cancel()
+    }
+    deadline.timeout(250, TimeUnit.MILLISECONDS)
+    val buffer = Buffer()
+    deadline.enter()
+    var readFailure: IOException? = null
+    val diagnosticTimeout: Boolean
+    try {
+        val source = source()
+        while (buffer.size < limit && source.read(buffer, limit - buffer.size) != -1L) {
+            // 网络端可能分块或缓慢发送；整个读取共享同一个截止时间。
+        }
+    } catch (failure: IOException) {
+        readFailure = failure
+    } finally {
+        diagnosticTimeout = deadline.exit()
+    }
+    if (readFailure != null && !diagnosticTimeout) throw readFailure
+    // 不让 close() 为复用连接而继续排空超出诊断上限的响应体。
+    if (buffer.size == limit && contentLength() != limit) call.cancel()
+    return classifyOpenAIAudioRejection(buffer.readUtf8())
+}
+
 /** 上游原生 AI 响应在解压后的实际读取字节超过上限。 */
 internal class UpstreamResponseTooLargeException : IOException("上游响应超过 1 MiB 限制。")
 
@@ -127,4 +157,5 @@ internal data class HttpResult(
     val statusCode: Int,
     val headers: Map<String, List<String>>,
     val body: String,
+    val audioRejection: OpenAIAudioRejection? = null,
 )

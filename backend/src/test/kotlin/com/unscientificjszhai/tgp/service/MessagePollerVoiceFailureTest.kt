@@ -1,6 +1,7 @@
 package com.unscientificjszhai.tgp.service
 
 import com.unscientificjszhai.tgp.models.*
+import com.unscientificjszhai.tgp.service.ai.agent.AudioTranscriptionFailedException
 import com.unscientificjszhai.tgp.service.ai.agent.MAX_AGENT_INLINE_MEDIA_BYTES
 import io.mockk.*
 import kotlinx.coroutines.CompletableDeferred
@@ -94,8 +95,10 @@ internal class MessagePollerVoiceFailureTest : MessagePollerFacadeTestSupport() 
     }
 
     @Test
-    fun `voice within the agent media limit reaches the agent`() = runBlocking {
-        for (size in listOf(MAX_AGENT_INLINE_MEDIA_BYTES - 1, MAX_AGENT_INLINE_MEDIA_BYTES)) {
+    fun `voice within the limit reaches the agent once and transcription failure produces an actionable reply`() = runBlocking {
+        for ((size, failsTranscription) in listOf(
+            MAX_AGENT_INLINE_MEDIA_BYTES - 1 to false, MAX_AGENT_INLINE_MEDIA_BYTES to false, 12 to true,
+        )) {
             val fixture = fixture()
             fixture.updates.saveLastUpdateId("100", 10)
             fixture.saveSettings(
@@ -106,9 +109,11 @@ internal class MessagePollerVoiceFailureTest : MessagePollerFacadeTestSupport() 
             )
             val chat = Chat(123, "private", firstName = "Test")
             val audioData = ByteArray(size)
+            val mime = if (failsTranscription) "application/octet-stream" else null
+            val path = if (failsTranscription) "voice.m4a" else "voice.ogg"
             coEvery { fixture.telegram.getUpdatesForToken("100:token", 11, 30) } returns GetUpdatesResponse(
                 true, listOf(
-                    Update(11, authorizedMessage(1, chat, voice = Voice("voice", "unique", 1, fileSize = size.toLong())))
+                    Update(11, authorizedMessage(1, chat, voice = Voice("voice", "unique", 1, mimeType = mime, fileSize = size.toLong())))
                 )
             )
             val finished = CompletableDeferred<Unit>()
@@ -117,22 +122,29 @@ internal class MessagePollerVoiceFailureTest : MessagePollerFacadeTestSupport() 
                 awaitCancellation()
             }
             coEvery { fixture.telegram.getFileForToken("100:token", "voice") } returns FileResponse(
-                true, TelegramFile("voice", "unique", fileSize = size.toLong(), filePath = "voice.ogg")
+                true, TelegramFile("voice", "unique", fileSize = size.toLong(), filePath = path)
             )
-            coEvery { fixture.telegram.downloadFileForToken("100:token", "voice.ogg") } returns audioData
+            coEvery { fixture.telegram.downloadFileForToken("100:token", path) } returns audioData
             coEvery { fixture.telegram.sendMessageForToken(any(), any(), any(), any()) } coAnswers { awaitCancellation() }
             coEvery { fixture.telegram.sendChatActionForToken(any(), any(), any()) } returns mockk()
-            coEvery { fixture.agent.sendMessage(null, any()) } returns "voice reply"
+            coEvery { fixture.agent.sendMessage(null, any()) } coAnswers {
+                if (failsTranscription) throw AudioTranscriptionFailedException()
+                "voice reply"
+            }
             fixture.poller.start()
             withTestCleanup(cleanup = { fixture.poller.closeAndJoin() }) {
                 withTimeout(5.seconds) { finished.await() }
                 val state = fixture.updates.getData("100")
                 assertEquals(11, state.lastUpdateId)
                 assertNull(state.retryCheckpoint)
-                assertEquals("voice reply", state.pendingTelegramReplies.single().text)
+                val reply = state.pendingTelegramReplies.single().text
+                if (failsTranscription) {
+                    assertTrue(reply.contains("转写接口和模型") && reply.contains("改发文字"))
+                } else assertEquals("voice reply", reply)
                 coVerify(exactly = 1) {
                     fixture.agent.sendMessage(null, match {
-                        it.size == 1 && it.single().data.contentEquals(audioData) && it.single().mimeType == "audio/ogg"
+                        it.size == 1 && it.single().data.contentEquals(audioData) &&
+                                it.single().mimeType == (if (failsTranscription) "audio/mp4" else "audio/ogg")
                     })
                 }
             }

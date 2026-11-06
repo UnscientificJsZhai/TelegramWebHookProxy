@@ -7,6 +7,7 @@ export interface AISettings {
     openAiApiKey: string;
     openAiBaseUrl: string;
     openAiFastMode: boolean;
+    openAiTranscriptionModel: string;
     selectedModel: string;
     agentEnabled: boolean;
     agentChatId: string;
@@ -38,7 +39,8 @@ export interface AppSettings {
 export type SettingsPatch = Partial<Omit<AppSettings, 'ai'>> & { ai?: Partial<AISettings> | null };
 
 export const DEFAULT_AI_SETTINGS: AISettings = {
-    provider: 'GEMINI', geminiApiKey: '', openAiApiKey: '', openAiBaseUrl: '', openAiFastMode: false, selectedModel: '',
+    provider: 'GEMINI', geminiApiKey: '', openAiApiKey: '', openAiBaseUrl: '', openAiFastMode: false,
+    openAiTranscriptionModel: 'gpt-transcribe', selectedModel: '',
     agentEnabled: false, agentChatId: '', globalContext: '', autoCleanContextIntervalMinutes: 0,
     silentContextCleanup: false, mcpServers: [],
     httpToolSettings: {enabled: false, targets: [], requestTimeoutMillis: 10000, maxConcurrentRequests: 2},

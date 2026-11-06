@@ -27,6 +27,8 @@ data class AppSettings(
     val accessControl: AccessControlSettings = AccessControlSettings(false, emptyList()),
 )
 
+internal const val DEFAULT_OPENAI_TRANSCRIPTION_MODEL = "gpt-transcribe"
+
 /**
  * AI 服务及代理功能的持久化设置。
  *
@@ -44,6 +46,7 @@ data class AppSettings(
  * @property mcpServers 要连接的 MCP 服务器配置；空列表表示不连接 MCP 服务器。
  * @property httpToolSettings 模型 HTTP 工具的受限出站设置；默认禁用且不声明工具。
  * @property openAiFastMode 是否为 OpenAI 聊天请求指定优先处理。关闭时省略服务层级参数。
+ * @property openAiTranscriptionModel 直传语音被拒绝后向同一网关请求的转写模型。
  */
 @Serializable
 data class AISettings(
@@ -60,6 +63,7 @@ data class AISettings(
     val mcpServers: List<MCPServerConfig> = emptyList(),
     val httpToolSettings: HttpToolSettings = HttpToolSettings(),
     val openAiFastMode: Boolean = false,
+    val openAiTranscriptionModel: String = DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
 )
 
 /**
@@ -304,6 +308,9 @@ internal fun validateAppSettingsResourceLimits(settings: AppSettings) {
         }
         require(ai.openAiBaseUrl.utf8ByteSize() <= 2 * 1024) { "OpenAI 基础地址不能超过 2 KiB。" }
         require(ai.selectedModel.utf8ByteSize() <= 256) { "模型名称不能超过 256 字节。" }
+        require(ai.openAiTranscriptionModel.isNotBlank() && ai.openAiTranscriptionModel.utf8ByteSize() <= 256) {
+            "语音转写模型不能为空且不能超过 256 字节。"
+        }
         require(ai.agentChatId.utf8ByteSize() <= 64) { "代理聊天标识不能超过 64 字节。" }
         require(ai.globalContext.utf8ByteSize() <= 64 * 1024) { "全局上下文不能超过 64 KiB。" }
     }

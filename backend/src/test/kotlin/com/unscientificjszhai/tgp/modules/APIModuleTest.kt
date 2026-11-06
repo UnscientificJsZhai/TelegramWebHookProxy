@@ -1436,6 +1436,46 @@ class APIModuleTest {
             coVerify(exactly = 0) { telegramService.updateBotCommands(any(), any()) }
         }
 
+    @Test
+    fun `transcription model supports new defaults custom IDs old clients and revision conflicts`() = withTestApi { repository, _, file ->
+        val key = "openAiTranscriptionModel"
+        suspend fun write(method: HttpMethod, body: JsonObject, etag: String? = null) =
+            client.request("/api/settings") {
+                this.method = method
+                header(HttpHeaders.IfMatch, etag ?: currentSettingsETag())
+                contentType(ContentType.Application.Json)
+                setBody(body.toString())
+            }
+        fun patch(value: JsonElement) = buildJsonObject { putJsonObject("ai") { put(key, value) } }
+        val ai = AISettings(provider = AIProvider.OPENAI, openAiBaseUrl = "https://gateway.example/v1")
+        val full = completeSettingsJson.encodeToJsonElement(AppSettings(ai = ai)).jsonObject
+        val oldAi = JsonObject(full.getValue("ai").jsonObject - key)
+        val oldFull = JsonObject(full + ("ai" to oldAi))
+
+        for (method in listOf(HttpMethod.Put, HttpMethod.Post, HttpMethod.Patch)) {
+            repository.replaceSettingsForTest(AppSettings())
+            val response = write(method, oldFull)
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals("gpt-transcribe", repository.settingsFlow.value.ai?.openAiTranscriptionModel)
+        }
+        val revision = currentSettingsETag()
+        val alias = "语".repeat(85) + "a" // 正好 256 个 UTF-8 字节。
+        assertEquals(HttpStatusCode.OK, write(HttpMethod.Patch, patch(JsonPrimitive("  $alias  ")), revision).status)
+        assertEquals(HttpStatusCode.PreconditionFailed, write(HttpMethod.Put, oldFull, revision).status)
+        for (method in listOf(HttpMethod.Put, HttpMethod.Post, HttpMethod.Patch)) {
+            val response = write(method, oldFull)
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(JsonPrimitive(alias), Json.parseToJsonElement(response.bodyAsText()).jsonObject
+                .getValue("ai").jsonObject[key])
+        }
+        val savedRevision = currentSettingsETag()
+        for (invalid in listOf(JsonNull, JsonPrimitive(123), JsonPrimitive("   "), JsonPrimitive(alias + "b"))) {
+            assertEquals(HttpStatusCode.BadRequest, write(HttpMethod.Patch, patch(invalid)).status)
+        }
+        assertEquals(savedRevision, currentSettingsETag())
+        assertEquals(alias, SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier()).settingsFlow.value.ai?.openAiTranscriptionModel)
+    }
+
     /** 验证兼容 POST 仍使用与 PUT 相同的完整严格设置契约。 */
     @Test
     fun `post settings remains a strict complete replacement compatibility route`() = withTestApi { repository, _, _ ->

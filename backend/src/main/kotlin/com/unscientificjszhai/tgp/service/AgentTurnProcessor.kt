@@ -11,6 +11,7 @@ import com.unscientificjszhai.tgp.repository.PendingTelegramReply
 import com.unscientificjszhai.tgp.repository.RetryCheckpointCommitResult
 import com.unscientificjszhai.tgp.repository.UpdatesRepository
 import com.unscientificjszhai.tgp.service.ai.agent.AgentService
+import com.unscientificjszhai.tgp.service.ai.agent.AudioTranscriptionFailedException
 import com.unscientificjszhai.tgp.service.ai.agent.MAX_AGENT_INLINE_MEDIA_BYTES
 import com.unscientificjszhai.tgp.service.ai.agent.MAX_AGENT_TEXT_BYTES
 import com.unscientificjszhai.tgp.utils.SafeLogging
@@ -37,6 +38,18 @@ import kotlin.time.Duration.Companion.milliseconds
 
 private const val AGENT_TURN_FAILURE_REPLY = "抱歉，该消息未能处理。"
 private const val VOICE_INPUT_FAILURE_REPLY = "抱歉，无法处理该语音，请发送不超过 2 MiB 的语音或改用文字。"
+
+/** Telegram 缺少 MIME 时沿用默认 OGG；泛用的二进制 MIME 可从下载文件名恢复已知容器。 */
+private fun telegramVoiceMimeType(mime: String?, filePath: String): String {
+    if (mime.isNullOrBlank()) return "audio/ogg"
+    if (!mime.substringBefore(';').trim().equals("application/octet-stream", ignoreCase = true)) return mime
+    return when (filePath.substringAfterLast('.', "").lowercase()) {
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "wav" -> "audio/wav"
+        else -> "audio/ogg"
+    }
+}
 
 /**
  * 串行消费单个 PollingSession 的工作，并执行不可重放的 Agent 回合状态机。
@@ -475,7 +488,7 @@ internal class AgentTurnProcessor(
             logger.warn("Voice caption for update {} exceeds the local pre-claim limit.", updateId)
             return UpdateCompletion.Retry
         }
-        val audioData = try {
+        val media = try {
             val fileResponse = when (
                 val result = admissionPolicy.runWhenAuthorized(session, ticket, authorization) {
                     telegramService.getFileForToken(session.token, voice.fileId)
@@ -492,7 +505,7 @@ internal class AgentTurnProcessor(
             if ((fileResponse.result?.fileSize ?: 0) > MAX_AGENT_INLINE_MEDIA_BYTES) return failVoiceInput()
             val filePath = fileResponse.result?.filePath
                 ?: throw IllegalStateException("Failed to get file path for voice message")
-            when (
+            val data = when (
                 val result = admissionPolicy.runWhenAuthorized(session, ticket, authorization) {
                     telegramService.downloadFileForToken(session.token, filePath)
                 }
@@ -500,6 +513,7 @@ internal class AgentTurnProcessor(
                 AuthorizedEffect.Confirmed -> return UpdateCompletion.Confirmed
                 is AuthorizedEffect.Executed -> result.value
             }
+            MediaData(data, telegramVoiceMimeType(voice.mimeType, filePath))
         } catch (e: CancellationException) {
             throw e
         } catch (_: TelegramFileDownloadRejectedException) {
@@ -514,8 +528,8 @@ internal class AgentTurnProcessor(
             )
             return UpdateCompletion.Retry
         }
-        if (audioData.size > MAX_AGENT_INLINE_MEDIA_BYTES) return failVoiceInput()
-        if (audioData.isEmpty()) {
+        if (media.data.size > MAX_AGENT_INLINE_MEDIA_BYTES) return failVoiceInput()
+        if (media.data.isEmpty()) {
             logger.warn("Voice input for update {} was empty before Agent claim.", updateId)
             return UpdateCompletion.Retry
         }
@@ -540,7 +554,7 @@ internal class AgentTurnProcessor(
                         expectedRetryCheckpointTarget = expectedRetryCheckpointTarget,
                         request = DurableAgentRequest.Voice(
                             message.caption,
-                            listOf(MediaData(audioData, voice.mimeType ?: "audio/ogg")),
+                            listOf(media),
                         ),
                     )
                 } finally {
@@ -637,7 +651,9 @@ internal class AgentTurnProcessor(
                             updatesRepository.failInProgressAgentTurn(
                                 session.botId,
                                 updateId,
-                                AGENT_TURN_FAILURE_REPLY,
+                                if (e is AudioTranscriptionFailedException) {
+                                    "语音转写失败，请检查转写接口和模型，或改发文字。"
+                                } else AGENT_TURN_FAILURE_REPLY,
                             )
                         }
                     }

@@ -20,8 +20,10 @@ import com.unscientificjszhai.tgp.utils.ResourceLimits
 import com.unscientificjszhai.tgp.utils.SafeLogging
 import com.unscientificjszhai.tgp.utils.SchemaValidatedJsonStorage
 import com.unscientificjszhai.tgp.utils.requireDurable
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonTransformingSerializer
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.io.File
@@ -67,7 +69,7 @@ class SettingsStore private constructor(
     private val logger = LoggerFactory.getLogger(SettingsStore::class.java)
     private val storage = SchemaValidatedJsonStorage(
         storage = AtomicJsonStorage(configFile.toPath(), ResourceLimits.SETTINGS_BYTES, fileOperations),
-        serializer = AppSettings.serializer(),
+        serializer = StoredAppSettingsSerializer,
         migrations = listOf(LEGACY_HTTP_PROXY_TYPE_MIGRATION),
         validator = ::validateAppSettingsResourceLimits,
         logger = logger,
@@ -107,6 +109,17 @@ class SettingsStore private constructor(
     internal fun commit(settings: AppSettings) {
         validateAccessControl(settings.accessControl)
         storage.commit(settings).requireDurable()
+    }
+}
+
+/** 仅在解码磁盘上的旧 AI 配置时沿用原转写模型，v0 与 v1 封套使用相同规则。 */
+private object StoredAppSettingsSerializer : JsonTransformingSerializer<AppSettings>(AppSettings.serializer()) {
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        val root = element as? JsonObject ?: return element
+        val ai = root["ai"] as? JsonObject ?: return root
+        if ("openAiTranscriptionModel" in ai) return root
+        val compatibleAi = JsonObject(ai + ("openAiTranscriptionModel" to JsonPrimitive("gpt-4o-mini-transcribe")))
+        return JsonObject(root + ("ai" to compatibleAi))
     }
 }
 

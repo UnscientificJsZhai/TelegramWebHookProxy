@@ -201,7 +201,10 @@ class SettingsChangeCoordinator @Inject constructor(
             throw SettingsGenerationMismatchException()
         }
 
-        val settings = transform(previousSettings)
+        val proposed = transform(previousSettings)
+        val settings = proposed.ai?.let { ai ->
+            proposed.copy(ai = ai.copy(openAiTranscriptionModel = ai.openAiTranscriptionModel.trim()))
+        } ?: proposed
         if (hasHistoricalInvalidAccessControl && !replacesHistoricalInvalidAccessControl) {
             throw HistoricalInvalidAccessControlException()
         }
@@ -499,8 +502,9 @@ private fun AppSettings.requiresAgentLifecycleBarrier(previous: AppSettings): Bo
     val effectiveApiKeyChanged = previous.effectiveApiKey() != effectiveApiKey()
     val openAiBaseUrlChanged = previousAi?.openAiBaseUrl != aiSettings?.openAiBaseUrl
     // 让下一回合等待新设置发布，已就绪的 OpenAI 会话可以直接复用。
-    val openAiFastModeChanged = aiSettings?.provider == AIProvider.OPENAI &&
-            previousAi?.openAiFastMode != aiSettings.openAiFastMode
+    val openAiTurnSettingsChanged = aiSettings?.provider == AIProvider.OPENAI &&
+            (previousAi?.openAiFastMode != aiSettings.openAiFastMode ||
+                    previousAi.openAiTranscriptionModel != aiSettings.openAiTranscriptionModel)
     val agentEnabledChanged = (previousAi?.agentEnabled ?: false) != (aiSettings?.agentEnabled ?: false)
     val agentChatIdChanged = previousAi?.agentChatId != aiSettings?.agentChatId
     val globalContextChanged = previousAi?.globalContext != aiSettings?.globalContext
@@ -512,7 +516,7 @@ private fun AppSettings.requiresAgentLifecycleBarrier(previous: AppSettings): Bo
             selectedModelChanged ||
             effectiveApiKeyChanged ||
             openAiBaseUrlChanged ||
-            openAiFastModeChanged ||
+            openAiTurnSettingsChanged ||
             previous.proxy != proxy ||
             agentEnabledChanged ||
             agentChatIdChanged ||

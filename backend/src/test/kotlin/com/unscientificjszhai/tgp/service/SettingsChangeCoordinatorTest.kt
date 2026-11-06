@@ -22,13 +22,20 @@ class SettingsChangeCoordinatorTest {
     }
 
     @Test
-    fun `legacy and versioned settings without Fast mode load as disabled`() {
+    fun `legacy and versioned AI settings retain their historical transcription and Fast defaults`() {
         val payload = """{"ai":{"provider":"OPENAI","selectedModel":"third-party-model"}}"""
         for (document in listOf(payload, """{"schemaVersion":1,"data":$payload}""")) {
             val file = File(tempDirectory, "settings.json").apply { writeText(document) }
-            val ai = SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier()).settingsFlow.value.ai
-            assertEquals(AISettings(provider = AIProvider.OPENAI, selectedModel = "third-party-model", openAiFastMode = false), ai)
+            val settings = SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier())
+            val old = AISettings(provider = AIProvider.OPENAI, selectedModel = "third-party-model",
+                openAiFastMode = false, openAiTranscriptionModel = "gpt-4o-mini-transcribe")
+            assertEquals(old, settings.settingsFlow.value.ai)
             assertEquals(document, file.readText())
+            settings.updateSettings { it.copy(chatId = "saved") }
+            assertEquals(old, SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier()).settingsFlow.value.ai)
+            settings.updateSettings { it.copy(ai = it.ai!!.copy(openAiTranscriptionModel = " gateway/asr ")) }
+            assertEquals("gateway/asr", SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier())
+                .settingsFlow.value.ai?.openAiTranscriptionModel)
         }
     }
 

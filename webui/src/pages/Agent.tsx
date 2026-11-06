@@ -78,13 +78,16 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
     };
     const credentialsDirty = (Object.keys(credentials) as (keyof typeof credentials)[]).some(key => draft[key] !== baseline[key]);
     const fastModeDirty = draft.openAiFastMode !== baseline.openAiFastMode;
+    const transcriptionModel = draft.openAiTranscriptionModel.trim();
+    const transcriptionDirty = draft.provider === 'OPENAI' && draft.openAiTranscriptionModel !== baseline.openAiTranscriptionModel;
+    const transcriptionInvalid = draft.provider === 'OPENAI' && (!transcriptionModel || utf8Length(transcriptionModel) > 256);
     const policyKeys = ['agentEnabled', 'agentChatId', 'globalContext', 'silentContextCleanup'] as const;
     const policyDirty = policyKeys.some(key => draft[key] !== baseline[key]) || interval !== String(baseline.autoCleanContextIntervalMinutes);
     const {
         value: selectedModel,
         dirty: modelDirty
     } = resolveModelSelection(modelDraft, baseline.selectedModel, models.currentModel);
-    const dirty = credentialsDirty || fastModeDirty || policyDirty || modelDirty;
+    const dirty = credentialsDirty || fastModeDirty || transcriptionDirty || policyDirty || modelDirty;
     const intervalValid = /^(0|[1-9]\d*)$/.test(interval) && Number(interval) <= 2147483647;
     const contextBytes = utf8Length(draft.globalContext);
     const keyBytes = utf8Length(draft.provider === 'GEMINI' ? draft.geminiApiKey : draft.openAiApiKey);
@@ -167,6 +170,11 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
                                        onChange={event => set('openAiBaseUrl', event.target.value)}
                                        placeholder="https://api.openai.com/v1" helperText="选填，留空使用默认地址。"
                                        error={utf8Length(draft.openAiBaseUrl) > 2048}/>
+                            <TextField label="语音转写模型" value={draft.openAiTranscriptionModel}
+                                       onChange={event => set('openAiTranscriptionModel', event.target.value)}
+                                       error={transcriptionInvalid} helperText={transcriptionInvalid
+                                ? '请填写不超过 256 个 UTF-8 字节的模型 ID。'
+                                : '聊天模型拒绝语音后使用。可直接填写网关提供的模型 ID。'}/>
                             <Box>
                                 <FormControlLabel label="Fast 模式（优先处理）" control={
                                     <Switch checked={draft.openAiFastMode}
@@ -180,13 +188,14 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
                         <Alert severity="info">更换提供商或当前 API 密钥并保存后，服务端会清空已选模型。请先保存凭据，再从下方列表选择模型，或在
                             Telegram 私聊中发送 /model 选择。</Alert>
                     </Stack>
-                    <SaveButton label="保存服务凭据" changed={credentialsDirty || fastModeDirty} disabled={disabled}
+                    <SaveButton label="保存服务凭据" changed={credentialsDirty || fastModeDirty || transcriptionDirty} disabled={disabled}
                                 saving={saving === 'credentials'}
                                 onSave={() => void saveGroup({
                                     ...(credentialsDirty ? credentials : {}),
                                     ...(fastModeDirty ? {openAiFastMode: draft.openAiFastMode} : {}),
+                                    ...(transcriptionDirty ? {openAiTranscriptionModel: transcriptionModel} : {}),
                                 }, 'credentials')}
-                                invalid={keyBytes > 512 || utf8Length(draft.openAiBaseUrl) > 2048}/>
+                                invalid={keyBytes > 512 || utf8Length(draft.openAiBaseUrl) > 2048 || transcriptionInvalid}/>
                 </SectionCard>
                 <SectionCard title="模型名称" icon={<PsychologyOutlined/>}
                              action={<Typography variant="caption" color="text.secondary">独立保存</Typography>}>

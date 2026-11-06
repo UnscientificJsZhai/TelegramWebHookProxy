@@ -14,17 +14,36 @@ import kotlinx.serialization.json.Json
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.time.Duration.Companion.seconds
 
 class NativeAgentHttpTimeoutTest {
+    @Test
+    fun `actual read timeout on an audio rejection is not converted to a fallback decision`() = runBlocking<Unit> {
+        MockWebServer().use { server ->
+            server.start()
+            val transport = CancellableOkHttpTransport(OkHttpClient.Builder().readTimeout(75, TimeUnit.MILLISECONDS).build())
+            try {
+                server.enqueue(MockResponse.Builder().code(422).body("unavailable").bodyDelay(2, TimeUnit.SECONDS).build())
+                assertFailsWith<SocketTimeoutException> {
+                    transport.execute(Request.Builder().url(server.url("/chat/completions")).build(), inspectAudioRejection = true)
+                }
+            } finally {
+                transport.close()
+            }
+        }
+    }
+
     @Test
     fun `OpenAI HTTP transport configures nine minute call and read timeouts`() =
         withInitializedService(AIProvider.OPENAI) { _, service ->

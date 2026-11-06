@@ -66,8 +66,6 @@ class OpenAIAgentService @Inject internal constructor(
 ) : ProviderAgentService() {
     private companion object {
         const val DEFAULT_MODEL = "gpt-5.6-luna"
-        const val TRANSCRIPTION_MODEL = "gpt-4o-mini-transcribe"
-        const val TELEGRAM_OGG_MIME_TYPE = "audio/ogg"
         val FALLBACK_MODELS = listOf(DEFAULT_MODEL, ChatModel.GPT_4O.toString())
     }
 
@@ -466,114 +464,64 @@ class OpenAIAgentService @Inject internal constructor(
     /**
      * 向当前会话发送文本和媒体数据，并返回模型最终回复。
      *
-     * 图像会以内联数据发送。Telegram OGG 语音会先通过转写端点转换为文本，再与配文一起进入聊天回合；
-     * 仅真实 WAV/MP3 MIME 类型且模型支持音频时才作为直接音频输入。其他媒体或空消息会被忽略。
-     * 此挂起函数会与会话重置串行执行。用户消息、模型工具调用和工具结果先在本地暂存，只有收到
-     * 不含工具调用的最终 assistant 消息后才会一次性提交；失败或取消不会影响既有成功会话。工具已
-     * 产生的外部副作用无法撤销，重试具有至少一次语义。
-     *
-     * @param text 可选的配文或指令内容；为 `null` 或空白时不创建文本内容片段。
-     * @param mediaData 要发送的媒体数据列表；可为空，元素的 MIME 类型决定其处理方式。
-     * @return 模型最终回复文本；没有可发送内容或模型未返回文本时返回空字符串。以 `Error:` 开头的
-     * 文本是模型的正常回复。
-     * @throws AudioTranscriptionTooLargeException OGG 语音超过 [MAX_AUDIO_TRANSCRIPTION_BYTES] 时，在构建
-     * multipart 请求前抛出；本次回合历史不会提交。
-     * @throws AudioTranscriptionFailedException OGG 转写请求失败、响应格式无效或返回空文本时抛出；本次回合
-     * 历史不会提交。
-     * @throws AgentTurnFailedException 当 API、协议、工具调用上限或其他非取消错误导致本次回合未完成时抛出；
-     * 本次回合历史不会提交。
-     * @throws IllegalStateException 当服务已关闭或 OpenAI HTTP 传输尚未初始化时抛出。
-     * @throws CancellationException 当调用协程、模型调用或工具调用被取消时抛出。
+     * 图像与支持的语音以内联原始字节发送。仅首次聊天请求拒绝本条音频时，转写后发起一次文本聊天。
+     * 工具续轮不会重试；只有最终成功时才提交整个回合的历史。
      */
     override suspend fun sendMessage(text: String?, mediaData: List<MediaData>): String = sessionMutex.withLock {
         check(!closed) { "OpenAI client is closed." }
         val currentClient = client
         check(currentClient != null || rawTransport != null) { "OpenAI client is not initialized." }
-        val fastMode = currentCoroutineContext()[AgentToolExecutionContext]?.openAiFastMode
-            ?: (settingsChangeCoordinator.settingsFlow.value.ai?.openAiFastMode == true)
-
-        var messageText = text
-        mediaData.filter { (_, mimeType) -> mimeType.normalizedMimeType() == TELEGRAM_OGG_MIME_TYPE }
-            .forEach { (data) ->
-                messageText = appendTranscription(messageText, transcribeTelegramOggLocked(data))
-            }
-        require((messageText ?: "").toByteArray(StandardCharsets.UTF_8).size <= MAX_AGENT_TEXT_BYTES) {
-            "消息文本超过本地上下文限制。"
-        }
-
+        val turn = currentCoroutineContext()[AgentToolExecutionContext]
+        val aiSettings = settingsChangeCoordinator.settingsFlow.value.ai
+        val fastMode = turn?.openAiFastMode ?: (aiSettings?.openAiFastMode == true)
+        val transcriptionModel = turn?.openAiTranscriptionModel ?: aiSettings?.openAiTranscriptionModel
+            ?: DEFAULT_OPENAI_TRANSCRIPTION_MODEL
         val contentParts = mutableListOf<ChatCompletionContentPart>()
-
-        if (!messageText.isNullOrBlank()) {
-            contentParts.add(
-                ChatCompletionContentPart.ofText(
-                    ChatCompletionContentPartText.builder().text(messageText).build()
-                )
-            )
-        }
+        val audioInputs = mutableListOf<Pair<OpenAIAudioFormat, ByteArray>>()
+        checkMessageTextSize(text)
+        if (!text.isNullOrBlank()) contentParts.add(openAITextPart(text))
 
         var inlineMediaBytes = 0
         for ((data, mimeType) in mediaData) {
-            val normalizedMimeType = mimeType.normalizedMimeType()
-            if (normalizedMimeType.startsWith("image/")) {
+            val normalized = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+            val audioFormat = OpenAIAudioFormat.fromMime(normalized)
+            if (audioFormat != null) {
+                if (data.size > MAX_AUDIO_TRANSCRIPTION_BYTES) throw AudioTranscriptionTooLargeException()
                 inlineMediaBytes = reserveInlineMedia(inlineMediaBytes, data.size)
-                val base64Data = Base64.getEncoder().encodeToString(data)
-                contentParts.add(
-                    ChatCompletionContentPart.ofImageUrl(
-                        ChatCompletionContentPartImage.builder()
-                            .imageUrl(
-                                ChatCompletionContentPartImage.ImageUrl.builder()
-                                    .url("data:$normalizedMimeType;base64,$base64Data")
-                                    .build()
-                            )
-                            .build()
-                    )
-                )
-            } else if (normalizedMimeType.directAudioFormat() != null) {
-                if (currentModel.contains("audio") || currentModel.startsWith("o1") || currentModel.startsWith("o3")) {
-                    inlineMediaBytes = reserveInlineMedia(inlineMediaBytes, data.size)
-                    contentParts.add(
-                        ChatCompletionContentPart.ofInputAudio(
-                            ChatCompletionContentPartInputAudio.builder()
-                                .inputAudio(
-                                    ChatCompletionContentPartInputAudio.InputAudio.builder()
-                                        .data(Base64.getEncoder().encodeToString(data))
-                                        .format(normalizedMimeType.directAudioFormat()!!)
-                                        .build()
-                                )
-                                .build()
-                        )
-                    )
-                } else {
-                    logger.warn(
-                        "Model {} might not support direct WAV/MP3 audio input. Skipping audio part.",
-                        currentModel
-                    )
-                }
-            } else if (normalizedMimeType.startsWith("audio/") && normalizedMimeType != TELEGRAM_OGG_MIME_TYPE) {
+                audioInputs.add(audioFormat to data)
+                contentParts.add(audioFormat.contentPart(data))
+            } else if (normalized.startsWith("image/")) {
+                inlineMediaBytes = reserveInlineMedia(inlineMediaBytes, data.size)
+                val url = "data:$normalized;base64,${Base64.getEncoder().encodeToString(data)}"
+                contentParts.add(ChatCompletionContentPart.ofImageUrl(
+                    ChatCompletionContentPartImage.builder()
+                        .imageUrl(ChatCompletionContentPartImage.ImageUrl.builder().url(url).build()).build(),
+                ))
+            } else if (normalized.startsWith("audio/")) {
                 logger.warn("Skipping unsupported direct audio MIME type.")
             }
         }
-
-        if (contentParts.isEmpty()) {
-            return@withLock ""
-        }
+        if (contentParts.isEmpty()) return@withLock ""
 
         try {
-            val userMessage = ChatCompletionMessageParam.ofUser(
-                ChatCompletionUserMessageParam.builder()
-                    .contentOfArrayOfContentParts(contentParts)
-                    .build()
-            )
-            val tentativeHistory = prepareOpenAiCandidate()
-            tentativeHistory.add(userMessage)
-            normalizeOpenAiCandidate(tentativeHistory, currentOpenAiTurnStart(tentativeHistory))
-            val reply = performChatLocked(currentClient, tentativeHistory, fastMode)
+            val routes = functionRouter().refresh()
+            var candidate = prepareOpenAiCandidate(contentParts)
+            val reply = try {
+                performChatLocked(currentClient, candidate, fastMode, routes, firstAudioRequest = audioInputs.isNotEmpty())
+            } catch (rejection: FirstAudioRequestRejected) {
+                currentCoroutineContext().ensureActive()
+                logger.info("OpenAI audio input rejected; status={}, category={}", rejection.status, rejection.category)
+                val transcripts = audioInputs.map { (format, bytes) -> transcribeAudioLocked(bytes, format, transcriptionModel) }
+                val userText = (listOfNotNull(text?.takeIf(String::isNotBlank)) + transcripts).joinToString("\n\n")
+                checkMessageTextSize(userText)
+                candidate = prepareOpenAiCandidate(listOf(openAITextPart(userText)), textHistory = true)
+                performChatLocked(currentClient, candidate, fastMode, routes)
+            }
+            currentCoroutineContext().ensureActive()
             history.clear()
-            history.addAll(tentativeHistory)
+            history.addAll(candidate)
             reply
         } catch (e: CancellationException) {
-            throw e
-        } catch (e: AudioTranscriptionTooLargeException) {
             throw e
         } catch (e: AudioTranscriptionFailedException) {
             throw e
@@ -585,31 +533,17 @@ class OpenAIAgentService @Inject internal constructor(
         }
     }
 
-    /**
-     * 在内存中提交 Telegram OGG 语音到 OpenAI 转写端点，并返回非空转写文本。
-     *
-     * 大小上限在创建 multipart 请求体前校验；请求始终复用当前 [CancellableOkHttpTransport]，所以关闭或
-     * 协程取消会中断原生 OkHttp Call。此方法不读取或写入临时文件，也不执行音频转码。
-     *
-     * @param data Telegram 下载得到的原始 OGG 字节；长度不得超过 [MAX_AUDIO_TRANSCRIPTION_BYTES]。
-     * @return 去除首尾空白后的非空转写文本。
-     * @throws AudioTranscriptionTooLargeException [data] 超过本地大小上限时抛出，不会创建网络请求。
-     * @throws AudioTranscriptionFailedException 转写请求失败、响应无 `text` 字段或文本为空时抛出。
-     * @throws CancellationException 调用协程或底层 HTTP 请求被取消时原样抛出。
-     */
-    private suspend fun transcribeTelegramOggLocked(data: ByteArray): String {
-        if (data.size > MAX_AUDIO_TRANSCRIPTION_BYTES) {
-            throw AudioTranscriptionTooLargeException()
-        }
+    /** 仅在直传被拒绝后上传本条原始音频，复用同一网关、认证和可取消的传输。 */
+    private suspend fun transcribeAudioLocked(data: ByteArray, format: OpenAIAudioFormat, model: String): String {
         val transport = rawTransport ?: throw AudioTranscriptionFailedException()
         return try {
             val requestBody = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
-                .addFormDataPart("model", TRANSCRIPTION_MODEL)
+                .addFormDataPart("model", model)
                 .addFormDataPart(
                     "file",
-                    "telegram-voice.ogg",
-                    data.toRequestBody(TELEGRAM_OGG_MIME_TYPE.toMediaType()),
+                    "telegram-voice.${format.extension}",
+                    data.toRequestBody(format.mimeType.toMediaType()),
                 )
                 .build()
             val response = transport.execute(
@@ -635,12 +569,15 @@ class OpenAIAgentService @Inject internal constructor(
         } catch (e: AudioTranscriptionFailedException) {
             throw e
         } catch (e: Exception) {
-            throw AudioTranscriptionFailedException(e)
+            throw AudioTranscriptionFailedException()
         }
     }
 
-    private fun appendTranscription(text: String?, transcription: String): String =
-        listOfNotNull(text?.takeIf(String::isNotBlank), transcription).joinToString("\n\n")
+    private fun checkMessageTextSize(text: String?) {
+        require((text ?: "").toByteArray(StandardCharsets.UTF_8).size <= MAX_AGENT_TEXT_BYTES) {
+            "消息文本超过本地上下文限制。"
+        }
+    }
 
     private fun reserveInlineMedia(current: Int, size: Int): Int {
         if (size !in 0..MAX_AGENT_INLINE_MEDIA_BYTES || current > MAX_AGENT_INLINE_MEDIA_BYTES - size) {
@@ -650,14 +587,21 @@ class OpenAIAgentService @Inject internal constructor(
     }
 
     /** 在候选副本上保留连续系统前缀，并为新的完整回合预留空间。 */
-    private fun prepareOpenAiCandidate(): MutableList<ChatCompletionMessageParam> {
-        val candidate = history.toMutableList()
+    private fun prepareOpenAiCandidate(
+        parts: List<ChatCompletionContentPart>,
+        textHistory: Boolean = false,
+    ): MutableList<ChatCompletionMessageParam> {
+        val candidate = if (textHistory) history.mapTo(mutableListOf()) { it.asTextHistory() } else history.toMutableList()
         normalizeOpenAiCandidate(
             candidate,
             currentTurnStart = null,
             maxEntries = MAX_AGENT_HISTORY_ENTRIES - 1,
             maxBytes = MAX_AGENT_HISTORY_BYTES - MAX_AGENT_TURN_RESERVATION_BYTES,
         )
+        candidate.add(ChatCompletionMessageParam.ofUser(
+            ChatCompletionUserMessageParam.builder().contentOfArrayOfContentParts(parts).build(),
+        ))
+        normalizeOpenAiCandidate(candidate, currentOpenAiTurnStart(candidate))
         return candidate
     }
 
@@ -701,15 +645,6 @@ class OpenAIAgentService @Inject internal constructor(
             throw AgentTurnFailedException("AI 会话历史无法安全编码。", error)
         }
 
-    private fun String.normalizedMimeType(): String = substringBefore(';').trim().lowercase(Locale.ROOT)
-
-    private fun String.directAudioFormat(): ChatCompletionContentPartInputAudio.InputAudio.Format? =
-        when (this) {
-            "audio/wav", "audio/x-wav" -> ChatCompletionContentPartInputAudio.InputAudio.Format.WAV
-            "audio/mpeg", "audio/mp3" -> ChatCompletionContentPartInputAudio.InputAudio.Format.MP3
-            else -> null
-        }
-
     private fun functionRouter(): LocalFunctionRouter {
         val currentProviders = localFunctionProviders
         if (!localFunctionRouter.uses(currentProviders)) {
@@ -725,9 +660,10 @@ class OpenAIAgentService @Inject internal constructor(
         client: OpenAIClient?,
         tentativeHistory: MutableList<ChatCompletionMessageParam>,
         fastMode: Boolean,
-        functionRouteSnapshot: LocalFunctionRouteSnapshot = functionRouter().refresh(),
+        functionRouteSnapshot: LocalFunctionRouteSnapshot,
         toolCallRounds: Int = 0,
         toolCallsExecuted: Int = 0,
+        firstAudioRequest: Boolean = false,
     ): String {
         val tools = functionRouteSnapshot.providedOpenAIFunctions().map { func ->
             ChatCompletionTool.ofFunction(
@@ -747,7 +683,7 @@ class OpenAIAgentService @Inject internal constructor(
                 }
             }
 
-            else -> executeRawOpenAIChat(currentTransport, params)
+            else -> executeRawOpenAIChat(currentTransport, params, firstAudioRequest)
         }
         val choice = response.choices().firstOrNull()
             ?: throw AgentTurnFailedException("OpenAI 响应未包含 assistant 消息。")
@@ -969,6 +905,7 @@ class OpenAIAgentService @Inject internal constructor(
     private suspend fun executeRawOpenAIChat(
         transport: CancellableOkHttpTransport,
         params: ChatCompletionCreateParams,
+        firstAudioRequest: Boolean,
     ): ChatCompletion {
         val mapper = jsonMapper()
         val request = rawOpenAIRequestBuilder(
@@ -979,11 +916,23 @@ class OpenAIAgentService @Inject internal constructor(
                 mapper.writeValueAsString(params._body()).toRequestBody("application/json; charset=utf-8".toMediaType())
             )
             .build()
-        val response = transport.execute(request)
+        val response = transport.execute(request, inspectAudioRejection = firstAudioRequest)
+        if (firstAudioRequest) {
+            val category = when (response.statusCode) {
+                413, 415 -> OpenAIAudioRejection.AUDIO
+                400, 422 -> response.audioRejection
+                else -> null
+            }
+            if (category != null && category != OpenAIAudioRejection.OTHER_PARAMETER) {
+                throw FirstAudioRequestRejected(response.statusCode, category)
+            }
+        }
         requireOpenAISuccess(response)
         JsonStructureLimits.validateJsonString(response.body)
         return mapper.readValue(response.body, ChatCompletion::class.java)
     }
+
+    private class FirstAudioRequestRejected(val status: Int, val category: OpenAIAudioRejection) : Exception()
 
     private suspend fun listRawOpenAIModels(transport: CancellableOkHttpTransport): List<Model> =
         fetchOpenAIModels(transport, rawOpenAIRequestBuilder("models").get().build())

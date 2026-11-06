@@ -41,5 +41,16 @@ describe('OpenAI Fast 模式', () => {
     it('切换到 Gemini 后隐藏 OpenAI 开关', () => {
         const markup = renderAgent({...DEFAULT_AI_SETTINGS, provider: 'GEMINI', openAiFastMode: true});
         expect(markup).not.toContain('Fast 模式（优先处理）');
+        expect(markup).not.toContain('语音转写模型');
+    });
+});
+
+describe('语音转写模型', () => {
+    it('聊天模型列表没有转写别名时仍在独立文本框回显', () => {
+        const markup = renderAgent({...DEFAULT_AI_SETTINGS, provider: 'OPENAI', openAiTranscriptionModel: 'gateway/asr'});
+        expect(markup).toContain('语音转写模型');
+        expect(markup).toMatch(/<input\b[^>]*value="gateway\/asr"/);
+        expect(markup).toMatch(/role="combobox"[^>]*>runtime-model<\//);
+        expect(markup).not.toContain('有未保存修改');
     });
 });
