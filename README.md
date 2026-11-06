@@ -297,6 +297,9 @@ npm install
 npm run dev
 ```
 
+`npm run build` 使用 `@typescript/native` 提供的 TypeScript 7 编译器。为兼容 `typescript-eslint`，
+`typescript` 依赖指向提供 TypeScript 6 API 的 `@typescript/typescript6`。[TypeScript 官方并行安装说明](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-6.0)
+
 前端开发服务器默认只代理前端页面；生产构建会由 Gradle 打包进后端 Shadow Jar，并由 Ktor 托管为单页应用。
 
 ## 项目结构
