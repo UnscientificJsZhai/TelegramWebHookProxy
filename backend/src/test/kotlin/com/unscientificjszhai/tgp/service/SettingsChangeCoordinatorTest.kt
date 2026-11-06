@@ -21,6 +21,17 @@ class SettingsChangeCoordinatorTest {
         tempDirectory.deleteRecursively()
     }
 
+    @Test
+    fun `legacy and versioned settings without Fast mode load as disabled`() {
+        val payload = """{"ai":{"provider":"OPENAI","selectedModel":"third-party-model"}}"""
+        for (document in listOf(payload, """{"schemaVersion":1,"data":$payload}""")) {
+            val file = File(tempDirectory, "settings.json").apply { writeText(document) }
+            val ai = SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier()).settingsFlow.value.ai
+            assertEquals(AISettings(provider = AIProvider.OPENAI, selectedModel = "third-party-model", openAiFastMode = false), ai)
+            assertEquals(document, file.readText())
+        }
+    }
+
     /** 设置入口会拒绝非法 UTF-8 与未知 v1 版本，且绝不改写待恢复的原始字节。 */
     @Test
     fun `settings load preserves malformed UTF8 and future version bytes`() {

@@ -1453,6 +1453,57 @@ class APIModuleTest {
         assertEquals(requested, repository.settingsFlow.value)
     }
 
+    @Test
+    fun `legacy full settings without Fast mode replace the saved flag with false`() = withTestApi { repository, _, _ ->
+        val ai = AISettings(provider = AIProvider.OPENAI, selectedModel = "third-party-model")
+        val expected = AppSettings(ai = ai)
+        val complete = completeSettingsJson.encodeToJsonElement(expected).jsonObject
+        val legacyAi = JsonObject(complete.getValue("ai").jsonObject - "openAiFastMode")
+        val legacy = JsonObject(complete + ("ai" to legacyAi))
+        for (method in listOf(HttpMethod.Put, HttpMethod.Post)) {
+            repository.replaceSettingsForTest(expected.copy(ai = ai.copy(openAiFastMode = true)))
+            val response = client.request("/api/settings") {
+                this.method = method
+                header(HttpHeaders.IfMatch, currentSettingsETag())
+                contentType(ContentType.Application.Json)
+                setBody(legacy.toString())
+            }
+            assertEquals(HttpStatusCode.OK, response.status)
+            val saved = Json.parseToJsonElement(response.bodyAsText()).jsonObject.getValue("ai").jsonObject
+            assertEquals(JsonPrimitive(false), saved["openAiFastMode"])
+            assertEquals(expected, repository.settingsFlow.value)
+        }
+    }
+
+    @Test
+    fun `Fast mode PATCH accepts only booleans and survives unrelated saves and reload`() =
+        withTestApi { repository, _, configFile ->
+            val ai = AISettings(provider = AIProvider.OPENAI, selectedModel = "third-party-model")
+            repository.replaceSettingsForTest(AppSettings(ai = ai))
+
+            suspend fun patchAi(field: String, value: JsonElement) = client.patch("/api/settings") {
+                header(HttpHeaders.IfMatch, currentSettingsETag())
+                contentType(ContentType.Application.Json)
+                setBody(buildJsonObject { putJsonObject("ai") { put(field, value) } }.toString())
+            }
+
+            assertEquals(HttpStatusCode.OK, patchAi("openAiFastMode", JsonPrimitive(true)).status)
+            assertEquals(HttpStatusCode.OK, patchAi("globalContext", JsonPrimitive("updated")).status)
+            val revision = currentSettingsETag()
+            for (invalid in listOf(JsonNull, JsonPrimitive(0), JsonPrimitive("false"), JsonObject(emptyMap()))) {
+                assertEquals(HttpStatusCode.BadRequest, patchAi("openAiFastMode", invalid).status)
+            }
+            assertEquals(revision, currentSettingsETag())
+            val expected = ai.copy(openAiFastMode = true, globalContext = "updated")
+            assertEquals(expected, SettingsChangeCoordinator.forTesting(configFile, ModelSwitchBarrier()).settingsFlow.value.ai)
+            val get = client.get("/api/settings")
+            val saved = Json.parseToJsonElement(get.bodyAsText()).jsonObject.getValue("ai").jsonObject
+            assertEquals(JsonPrimitive(true), saved["openAiFastMode"])
+
+            assertEquals(HttpStatusCode.OK, patchAi("openAiFastMode", JsonPrimitive(false)).status)
+            assertEquals(expected.copy(openAiFastMode = false), repository.settingsFlow.value.ai)
+        }
+
     /**
      * 验证读取和成功写入响应包含严格 PUT 所需的默认值及显式 null，可直接作为完整请求体回写。
      */

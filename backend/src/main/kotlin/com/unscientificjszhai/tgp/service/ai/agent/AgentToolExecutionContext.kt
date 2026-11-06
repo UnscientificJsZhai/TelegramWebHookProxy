@@ -7,22 +7,24 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 /**
- * 固定单个 Agent 回合可使用的本地工具配置。
+ * 固定单个 Agent 回合的请求参数与本地工具配置。
  *
- * 此上下文只保存不含 Telegram token 的工具授权快照；安装后，工具调用不得改读当前设置。
+ * 此上下文按回合准入时的设置构建，避免工具续轮读到下一次设置变更。快照不含凭据。
  *
  * @property settingsVersion 创建快照的单调设置版本。
  * @property httpToolSettings 深复制后的 HTTP 工具设置；没有可用 HTTP 工具时为 `null`。
  * @property taskAgentChatId 固定的定时任务代理会话；未配置时为 `null`。
+ * @property openAiFastMode 本回合的 OpenAI 聊天请求是否使用优先处理。
  */
 internal class AgentToolExecutionContext private constructor(
     val settingsVersion: Long,
     val httpToolSettings: HttpToolSettings?,
     val taskAgentChatId: String?,
+    val openAiFastMode: Boolean,
 ) : AbstractCoroutineContextElement(Key) {
     internal companion object Key : CoroutineContext.Key<AgentToolExecutionContext> {
         /**
-         * 从同一个已发布设置快照捕获工具配置。
+         * 从同一个已发布设置快照捕获模型参数与工具配置。
          *
          * @param settingsUpdate 要捕获的设置更新。
          * @return 即使所有工具能力都不可用也返回固定上下文；不可用能力以对应属性的 `null` 表示。
@@ -44,7 +46,12 @@ internal class AgentToolExecutionContext private constructor(
                         )
                     }
             }.getOrNull()
-            return AgentToolExecutionContext(settingsUpdate.version, httpToolSettings, settings.ai?.agentChatId)
+            return AgentToolExecutionContext(
+                settingsVersion = settingsUpdate.version,
+                httpToolSettings = httpToolSettings,
+                taskAgentChatId = settings.ai?.agentChatId,
+                openAiFastMode = settings.ai?.openAiFastMode == true,
+            )
         }
     }
 }

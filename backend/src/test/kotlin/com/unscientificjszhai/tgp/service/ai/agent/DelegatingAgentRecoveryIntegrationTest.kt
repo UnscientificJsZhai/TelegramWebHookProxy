@@ -4,6 +4,7 @@ import com.unscientificjszhai.tgp.di.AgentComponent
 import com.unscientificjszhai.tgp.models.AIProvider
 import com.unscientificjszhai.tgp.models.AISettings
 import com.unscientificjszhai.tgp.models.AppSettings
+import com.unscientificjszhai.tgp.models.MediaData
 import com.unscientificjszhai.tgp.repository.SkillRepository
 import com.unscientificjszhai.tgp.service.SettingsChangeCoordinator
 import com.unscientificjszhai.tgp.service.replaceSettingsForTest
@@ -11,61 +12,28 @@ import com.unscientificjszhai.tgp.service.ai.MCPClientService
 import io.mockk.mockk
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.*
+import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 class DelegatingAgentRecoveryIntegrationTest {
     @Test
-    fun `saving unrelated settings retains the published OpenAI service and conversation history`() = runBlocking {
-        val directory = Files.createTempDirectory("delegating-agent-retain-history").toFile()
-        val server = MockWebServer()
-        val parentJob = SupervisorJob(coroutineContext[Job])
-        val scope = CoroutineScope(coroutineContext + parentJob)
-        var delegating: DelegatingAgentService? = null
-        try {
-            server.start()
-            server.enqueue(
-                MockResponse.Builder().code(200).body(
-                    """{"data":[{"id":"gpt-5.6-luna","object":"model","created":0,"owned_by":"test"}]}""",
-                ).build()
-            )
-            repeat(2) {
-                server.enqueue(
-                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(
-                        """{"id":"completion","object":"chat.completion","created":0,"model":"gpt-5.6-luna","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"reply"}}]}""",
-                    ).build()
-                )
-            }
-            val barrier = ModelSwitchBarrier()
-            val settings = SettingsChangeCoordinator.forTesting(File(directory, "settings.json"), barrier)
-            val skills = SkillRepository.forTesting(File(directory, "skills.json"))
-            settings.replaceSettingsForTest(
-                AppSettings(
-                    ai = AISettings(
-                        provider = AIProvider.OPENAI,
-                        openAiApiKey = "test-key",
-                        openAiBaseUrl = server.url("/v1").toString().trimEnd('/'),
-                        selectedModel = "gpt-5.6-luna",
-                        agentEnabled = true,
-                    )
-                )
-            )
-            val components = CopyOnWriteArrayList<TestAgentComponent>()
-            val factory = object : AgentComponent.Factory {
-                override fun create(): AgentComponent =
-                    TestAgentComponent(scope, settings, skills).also(components::add)
-            }
-            val service = DelegatingAgentService(factory, settings, skills, barrier, scope)
-            delegating = service
-            withTimeout(5.seconds) { service.availability.first { it.state == AgentAvailabilityState.READY } }
+    fun `saving unrelated settings retains the published OpenAI service and conversation history`() =
+        withReadyOpenAiAgent { server, settings, service ->
+            repeat(2) { server.enqueue(chatCompletion()) }
             assertEquals("reply", service.sendMessage("first history canary"))
             settings.updateSettings { current ->
                 current.copy(
@@ -80,15 +48,138 @@ class DelegatingAgentRecoveryIntegrationTest {
             withTimeout(5.seconds) {
                 service.availability.first { it.state == AgentAvailabilityState.READY && it.settingsVersion == version }
             }
-            assertFalse(barrier.isSwitching)
             assertEquals("reply", service.sendMessage("second history canary"))
-            assertEquals(1, components.size)
             assertEquals(3, server.requestCount)
-            assertEquals("/v1/models", server.takeRequest().url.encodedPath)
-            assertTrue(server.takeRequest().body!!.utf8().contains("first history canary"))
-            val secondBody = server.takeRequest().body!!.utf8()
+            assertTrue(takeChatRequest(server).toString().contains("first history canary"))
+            val secondBody = takeChatRequest(server).toString()
             assertTrue(secondBody.contains("first history canary"))
             assertTrue(secondBody.contains("second history canary"))
+        }
+
+    @Test
+    fun `a third party that rejects service tier works by default and recovers when Fast mode is disabled`() =
+        withReadyOpenAiAgent { server, settings, service ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = Json.parseToJsonElement(assertNotNull(request.body).utf8()).jsonObject
+                    return if ("service_tier" in body) {
+                        MockResponse.Builder().code(400).body("""{"error":{"message":"unsupported service_tier"}}""").build()
+                    } else chatCompletion()
+                }
+            }
+
+            assertEquals("reply", service.sendMessage("before-toggle"))
+            assertFalse("service_tier" in takeChatRequest(server))
+            settings.setFastMode(true)
+            assertFailsWith<AgentTurnFailedException> { service.sendMessage("rejected-turn") }
+            assertEquals(JsonPrimitive("priority"), takeChatRequest(server)["service_tier"])
+            assertEquals(3, server.requestCount) // 模型发现、普通回合、上游明确拒绝的回合各一次。
+
+            settings.setFastMode(false)
+            assertEquals("reply", service.sendMessage("after-toggle"))
+            val resumed = takeChatRequest(server)
+            assertFalse("service_tier" in resumed)
+            val history = resumed.getValue("messages").toString()
+            assertTrue(history.contains("before-toggle"))
+            assertFalse(history.contains("rejected-turn"))
+        }
+
+    @Test
+    fun `tool continuation keeps its admitted Fast mode and the next turn uses the new setting`() =
+        withReadyOpenAiAgent { server, settings, service ->
+            settings.setFastMode(true)
+            coroutineScope {
+                val turn = async { service.sendMessage("read a skill") }
+                val first = withContext(Dispatchers.IO) { takeChatRequest(server) }
+                assertEquals(JsonPrimitive("priority"), first["service_tier"])
+                settings.setFastMode(false)
+                val toolCall = """{"id":"read-1","type":"function","function":{"name":"read_skill","arguments":"{\"id\":\"example\"}"}}"""
+                server.enqueue(chatCompletion("""{"role":"assistant","tool_calls":[$toolCall]}""", "tool_calls"))
+                server.enqueue(chatCompletion())
+                assertEquals("reply", turn.await())
+            }
+            val continuation = takeChatRequest(server)
+            assertEquals(JsonPrimitive("priority"), continuation["service_tier"])
+            assertEquals(JsonPrimitive("read-1"), continuation.getValue("messages").jsonArray.last().jsonObject["tool_call_id"])
+            server.enqueue(chatCompletion())
+            assertEquals("reply", service.sendMessage("next turn"))
+            assertFalse("service_tier" in takeChatRequest(server))
+        }
+
+    @Test
+    fun `voice turns request priority for chat but omit it from transcription`() =
+        withReadyOpenAiAgent(fastMode = true) { server, _, service ->
+            server.enqueue(MockResponse.Builder().body("""{"text":"voice message"}""").build())
+            server.enqueue(chatCompletion())
+            val voice = MediaData("OggS".encodeToByteArray(), "audio/ogg")
+            assertEquals("reply", service.sendMessage(null, listOf(voice)))
+
+            val transcription = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertEquals("/v1/audio/transcriptions", transcription.target)
+            assertFalse(assertNotNull(transcription.body).utf8().contains("service_tier"))
+            assertEquals(JsonPrimitive("priority"), takeChatRequest(server)["service_tier"])
+        }
+
+    private fun SettingsChangeCoordinator.setFastMode(enabled: Boolean) {
+        updateSettings { it.copy(ai = it.ai!!.copy(openAiFastMode = enabled)) }
+    }
+
+    private fun chatCompletion(
+        message: String = """{"role":"assistant","content":"reply"}""",
+        finishReason: String = "stop",
+    ) = MockResponse.Builder().setHeader("Content-Type", "application/json").body(
+        """{"id":"completion","object":"chat.completion","created":0,"model":"gpt-5.6-luna","choices":[{"index":0,"finish_reason":"$finishReason","message":$message}]}""",
+    ).build()
+
+    private fun takeChatRequest(server: MockWebServer): JsonObject {
+        val request = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+        assertEquals("/v1/chat/completions", request.url.encodedPath)
+        return Json.parseToJsonElement(assertNotNull(request.body).utf8()).jsonObject
+    }
+
+    private fun withReadyOpenAiAgent(
+        fastMode: Boolean = false,
+        test: suspend (MockWebServer, SettingsChangeCoordinator, DelegatingAgentService) -> Unit,
+    ) = runBlocking {
+        val directory = Files.createTempDirectory("delegating-agent-retain-history").toFile()
+        val server = MockWebServer()
+        val parentJob = SupervisorJob(coroutineContext[Job])
+        val scope = CoroutineScope(coroutineContext + parentJob)
+        var delegating: DelegatingAgentService? = null
+        try {
+            server.start()
+            server.enqueue(
+                MockResponse.Builder().code(200).body(
+                    """{"data":[{"id":"gpt-5.6-luna","object":"model","created":0,"owned_by":"test"}]}""",
+                ).build()
+            )
+            val barrier = ModelSwitchBarrier()
+            val settings = SettingsChangeCoordinator.forTesting(File(directory, "settings.json"), barrier)
+            val skills = SkillRepository.forTesting(File(directory, "skills.json"))
+            settings.replaceSettingsForTest(
+                AppSettings(
+                    ai = AISettings(
+                        provider = AIProvider.OPENAI,
+                        openAiApiKey = "test-key",
+                        openAiBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                        selectedModel = "gpt-5.6-luna",
+                        agentEnabled = true,
+                        openAiFastMode = fastMode,
+                    )
+                )
+            )
+            val components = CopyOnWriteArrayList<TestAgentComponent>()
+            val factory = object : AgentComponent.Factory {
+                override fun create(): AgentComponent =
+                    TestAgentComponent(scope, settings, skills).also(components::add)
+            }
+            val service = DelegatingAgentService(factory, settings, skills, barrier, scope)
+            delegating = service
+            withTimeout(5.seconds) { service.availability.first { it.state == AgentAvailabilityState.READY } }
+            assertEquals("/v1/models", assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).target)
+            withTimeout(10.seconds) { test(server, settings, service) }
+            assertFalse(barrier.isSwitching)
+            assertEquals(1, components.size)
         } finally {
             delegating?.close()?.join()
             parentJob.cancelAndJoin()

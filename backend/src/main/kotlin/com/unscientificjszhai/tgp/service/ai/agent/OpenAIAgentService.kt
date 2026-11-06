@@ -489,6 +489,8 @@ class OpenAIAgentService @Inject internal constructor(
         check(!closed) { "OpenAI client is closed." }
         val currentClient = client
         check(currentClient != null || rawTransport != null) { "OpenAI client is not initialized." }
+        val fastMode = currentCoroutineContext()[AgentToolExecutionContext]?.openAiFastMode
+            ?: (settingsChangeCoordinator.settingsFlow.value.ai?.openAiFastMode == true)
 
         var messageText = text
         mediaData.filter { (_, mimeType) -> mimeType.normalizedMimeType() == TELEGRAM_OGG_MIME_TYPE }
@@ -565,7 +567,7 @@ class OpenAIAgentService @Inject internal constructor(
             val tentativeHistory = prepareOpenAiCandidate()
             tentativeHistory.add(userMessage)
             normalizeOpenAiCandidate(tentativeHistory, currentOpenAiTurnStart(tentativeHistory))
-            val reply = performChatLocked(currentClient, tentativeHistory)
+            val reply = performChatLocked(currentClient, tentativeHistory, fastMode)
             history.clear()
             history.addAll(tentativeHistory)
             reply
@@ -722,6 +724,7 @@ class OpenAIAgentService @Inject internal constructor(
     private suspend fun performChatLocked(
         client: OpenAIClient?,
         tentativeHistory: MutableList<ChatCompletionMessageParam>,
+        fastMode: Boolean,
         functionRouteSnapshot: LocalFunctionRouteSnapshot = functionRouter().refresh(),
         toolCallRounds: Int = 0,
         toolCallsExecuted: Int = 0,
@@ -734,17 +737,17 @@ class OpenAIAgentService @Inject internal constructor(
             )
         }
 
-        val paramsBuilder = createChatCompletionParams(tools, tentativeHistory)
+        val params = createChatCompletionParams(tools, tentativeHistory, fastMode)
 
         val response = when (val currentTransport = rawTransport) {
             null -> {
                 val currentClient = client ?: throw IllegalStateException("OpenAI client is not initialized.")
                 withContext(Dispatchers.IO) {
-                    currentClient.chat().completions().create(paramsBuilder)
+                    currentClient.chat().completions().create(params)
                 }
             }
 
-            else -> executeRawOpenAIChat(currentTransport, paramsBuilder)
+            else -> executeRawOpenAIChat(currentTransport, params)
         }
         val choice = response.choices().firstOrNull()
             ?: throw AgentTurnFailedException("OpenAI 响应未包含 assistant 消息。")
@@ -776,6 +779,7 @@ class OpenAIAgentService @Inject internal constructor(
                 performChatLocked(
                     client,
                     tentativeHistory,
+                    fastMode,
                     functionRouteSnapshot,
                     toolCallRounds + 1,
                     toolCallsExecuted + validatedToolCalls.size,
@@ -936,10 +940,15 @@ class OpenAIAgentService @Inject internal constructor(
     private fun createChatCompletionParams(
         tools: List<ChatCompletionTool>,
         historySnapshot: List<ChatCompletionMessageParam>,
+        fastMode: Boolean,
     ): ChatCompletionCreateParams {
         val paramsBuilder = ChatCompletionCreateParams.builder()
             .model(ChatModel.of(currentModel))
             .messages(historySnapshot)
+
+        if (fastMode) {
+            paramsBuilder.serviceTier(ChatCompletionCreateParams.ServiceTier.PRIORITY)
+        }
 
         if (tools.isNotEmpty()) {
             paramsBuilder.tools(tools)

@@ -370,6 +370,7 @@ private val AI_SETTINGS_FIELDS = setOf(
     "geminiApiKey",
     "openAiApiKey",
     "openAiBaseUrl",
+    "openAiFastMode",
     "selectedModel",
     "agentEnabled",
     "agentChatId",
@@ -590,12 +591,10 @@ private fun JsonObject.validateCompleteProxySettings() {
 }
 
 private fun JsonObject.validateCompleteAiSettings() {
-    requireExactKeys(AI_SETTINGS_FIELDS)
-    (AI_SETTINGS_FIELDS - setOf("mcpServers", "httpToolSettings")).forEach { field ->
-        getValue(field).requireNonNullJsonValue()
-    }
-    getValue("mcpServers").requireJsonArray().forEach { it.requireJsonObject().validateCompleteMcpServer() }
-    getValue("httpToolSettings").requireJsonObject().validateCompleteHttpToolSettings()
+    // 旧客户端的完整设置可以省略 Fast 模式，由 AISettings 的默认值补齐。
+    require(keys.containsAll(AI_SETTINGS_FIELDS - "openAiFastMode"))
+    getValue("httpToolSettings").requireJsonObject().requireExactKeys(HTTP_TOOL_SETTINGS_FIELDS)
+    validateAiSettingsFields()
 }
 
 private fun JsonObject.validateCompleteMcpServer() {
@@ -603,14 +602,6 @@ private fun JsonObject.validateCompleteMcpServer() {
     getValue("name").requireNonNullJsonValue()
     getValue("url").requireNonNullJsonValue()
     getValue("headers").requireJsonObject().validateHeaders()
-}
-
-private fun JsonObject.validateCompleteHttpToolSettings() {
-    requireExactKeys(HTTP_TOOL_SETTINGS_FIELDS)
-    getValue("enabled").requireNonNullJsonValue()
-    getValue("requestTimeoutMillis").requireNonNullJsonValue()
-    getValue("maxConcurrentRequests").requireNonNullJsonValue()
-    getValue("targets").requireJsonArray().forEach { it.requireJsonObject().validateCompleteHttpCallTarget() }
 }
 
 private fun JsonObject.validateCompleteHttpCallTarget() {
@@ -625,7 +616,7 @@ private fun JsonObject.validateSettingsPatch() {
             "accessControl" -> value.requireJsonObject().validateCompleteAccessControl()
             "telegramToken", "chatId" -> value.requireNonNullJsonValue()
             "proxy" -> value.validateNullablePatchObject(JsonObject::validateProxySettingsPatch)
-            "ai" -> value.validateNullablePatchObject(JsonObject::validateAiSettingsPatch)
+            "ai" -> value.validateNullablePatchObject(JsonObject::validateAiSettingsFields)
         }
     }
 }
@@ -639,10 +630,13 @@ private fun JsonObject.validateProxySettingsPatch() {
     }
 }
 
-private fun JsonObject.validateAiSettingsPatch() {
+private fun JsonObject.validateAiSettingsFields() {
     requireKnownKeys(AI_SETTINGS_FIELDS)
     forEach { (field, value) ->
         when (field) {
+            "openAiFastMode" -> require(
+                value is JsonPrimitive && !value.isString && value.content.toBooleanStrictOrNull() != null
+            )
             "mcpServers" -> value.requireJsonArray().forEach { it.requireJsonObject().validateCompleteMcpServer() }
             "httpToolSettings" -> value.requireJsonObject().validateHttpToolSettingsPatch()
             else -> value.requireNonNullJsonValue()

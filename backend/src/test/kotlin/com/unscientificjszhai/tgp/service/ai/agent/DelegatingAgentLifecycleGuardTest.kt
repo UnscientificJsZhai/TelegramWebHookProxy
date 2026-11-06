@@ -54,6 +54,7 @@ class DelegatingAgentLifecycleGuardTest {
                     ai = current.ai!!.copy(
                         openAiApiKey = "unused-key",
                         openAiBaseUrl = "https://unused.example/v1",
+                        openAiFastMode = true,
                     )
                 )
             }

@@ -34,6 +34,7 @@ describe('分区配置保存', () => {
         expect(settings.ai).toEqual({
             ...DEFAULT_AI_SETTINGS,
             ...partialAi,
+            openAiFastMode: false,
             mcpServers: [],
             httpToolSettings: DEFAULT_AI_SETTINGS.httpToolSettings,
         });

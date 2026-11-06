@@ -66,7 +66,7 @@ class DelegatingAgentService @Inject internal constructor(
      * @property baseUrl 目标提供商基础地址。
      * @property proxySettings 目标网络代理设置。
      * @property telegramToken 控制 Telegram 授权生命周期的令牌。
-     * @property sessionSettings 排除非活动凭据和自动清理策略后的有效会话配置。
+     * @property sessionSettings 排除非活动凭据、回合级请求参数和自动清理策略后的有效会话配置。
      * @property skillsVersion 已批准技能变更事件的本地代次。
      */
     private data class AgentConfiguration(
@@ -356,6 +356,7 @@ class DelegatingAgentService @Inject internal constructor(
                 geminiApiKey = "",
                 openAiApiKey = "",
                 openAiBaseUrl = "",
+                openAiFastMode = false,
                 autoCleanContextIntervalMinutes = 0,
                 silentContextCleanup = false,
             ),

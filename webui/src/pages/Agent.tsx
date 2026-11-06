@@ -77,13 +77,14 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
         openAiBaseUrl: draft.openAiBaseUrl
     };
     const credentialsDirty = (Object.keys(credentials) as (keyof typeof credentials)[]).some(key => draft[key] !== baseline[key]);
+    const fastModeDirty = draft.openAiFastMode !== baseline.openAiFastMode;
     const policyKeys = ['agentEnabled', 'agentChatId', 'globalContext', 'silentContextCleanup'] as const;
     const policyDirty = policyKeys.some(key => draft[key] !== baseline[key]) || interval !== String(baseline.autoCleanContextIntervalMinutes);
     const {
         value: selectedModel,
         dirty: modelDirty
     } = resolveModelSelection(modelDraft, baseline.selectedModel, models.currentModel);
-    const dirty = credentialsDirty || policyDirty || modelDirty;
+    const dirty = credentialsDirty || fastModeDirty || policyDirty || modelDirty;
     const intervalValid = /^(0|[1-9]\d*)$/.test(interval) && Number(interval) <= 2147483647;
     const contextBytes = utf8Length(draft.globalContext);
     const keyBytes = utf8Length(draft.provider === 'GEMINI' ? draft.geminiApiKey : draft.openAiApiKey);
@@ -99,17 +100,18 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
         try {
             const next = await update(buildAiPatch(saved.settings.ai, patch), saved.etag);
             const nextAi = next.settings.ai ?? DEFAULT_AI_SETTINGS;
+            const connectionChanged = group === 'credentials' && credentialsDirty;
             setSaved(next);
             setDraft(previous => ({
                 ...previous,
                 ...Object.fromEntries(Object.keys(patch).map(key => [key, nextAi[key as keyof AISettings]])),
-                ...(group === 'credentials' ? {selectedModel: nextAi.selectedModel} : {}),
+                ...(connectionChanged ? {selectedModel: nextAi.selectedModel} : {}),
             }));
-            if (group === 'credentials') setModelReloadEpoch(previous => previous + 1);
-            if (group === 'credentials' || group === 'model') setModelDraft(null);
+            if (connectionChanged) setModelReloadEpoch(previous => previous + 1);
+            if (connectionChanged || group === 'model') setModelDraft(null);
             if (group === 'policy') setInterval(String(nextAi.autoCleanContextIntervalMinutes));
             setNotice({
-                message: group === 'credentials' ? '服务凭据已保存，请选择模型。' : '配置已保存',
+                message: connectionChanged ? '服务凭据已保存，请选择模型。' : '配置已保存',
                 severity: 'success'
             });
             return true;
@@ -157,21 +159,33 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
                             value="GEMINI">Google Gemini</MenuItem><MenuItem value="OPENAI">OpenAI（兼容 API）</MenuItem></TextField>
                         {draft.provider === 'GEMINI' ? <SecretField label="Gemini API 密钥" value={draft.geminiApiKey}
                                                                     onChange={event => set('geminiApiKey', event.target.value)}
-                                                                    error={keyBytes > 512}/> : <><SecretField
-                            label="OpenAI API 密钥" value={draft.openAiApiKey}
-                            onChange={event => set('openAiApiKey', event.target.value)}
-                            error={keyBytes > 512}/><TextField label="接口基准地址（Base URL）"
-                                                               value={draft.openAiBaseUrl}
-                                                               onChange={event => set('openAiBaseUrl', event.target.value)}
-                                                               placeholder="https://api.openai.com/v1"
-                                                               helperText="选填，留空使用默认地址。"
-                                                               error={utf8Length(draft.openAiBaseUrl) > 2048}/></>}
+                                                                    error={keyBytes > 512}/> : <>
+                            <SecretField label="OpenAI API 密钥" value={draft.openAiApiKey}
+                                         onChange={event => set('openAiApiKey', event.target.value)}
+                                         error={keyBytes > 512}/>
+                            <TextField label="接口基准地址（Base URL）" value={draft.openAiBaseUrl}
+                                       onChange={event => set('openAiBaseUrl', event.target.value)}
+                                       placeholder="https://api.openai.com/v1" helperText="选填，留空使用默认地址。"
+                                       error={utf8Length(draft.openAiBaseUrl) > 2048}/>
+                            <Box>
+                                <FormControlLabel label="Fast 模式（优先处理）" control={
+                                    <Switch checked={draft.openAiFastMode}
+                                            onChange={event => set('openAiFastMode', event.target.checked)}
+                                            slotProps={{input: {'aria-describedby': 'openai-fast-mode-hint'}}}/>
+                                }/>
+                                <Typography id="openai-fast-mode-hint" variant="caption" color="text.secondary"
+                                            sx={{display: 'block'}}>仅在当前接口和模型支持优先处理时开启。</Typography>
+                            </Box>
+                        </>}
                         <Alert severity="info">更换提供商或当前 API 密钥并保存后，服务端会清空已选模型。请先保存凭据，再从下方列表选择模型，或在
                             Telegram 私聊中发送 /model 选择。</Alert>
                     </Stack>
-                    <SaveButton label="保存服务凭据" changed={credentialsDirty} disabled={disabled}
+                    <SaveButton label="保存服务凭据" changed={credentialsDirty || fastModeDirty} disabled={disabled}
                                 saving={saving === 'credentials'}
-                                onSave={() => void saveGroup(credentials, 'credentials')}
+                                onSave={() => void saveGroup({
+                                    ...(credentialsDirty ? credentials : {}),
+                                    ...(fastModeDirty ? {openAiFastMode: draft.openAiFastMode} : {}),
+                                }, 'credentials')}
                                 invalid={keyBytes > 512 || utf8Length(draft.openAiBaseUrl) > 2048}/>
                 </SectionCard>
                 <SectionCard title="模型名称" icon={<PsychologyOutlined/>}
