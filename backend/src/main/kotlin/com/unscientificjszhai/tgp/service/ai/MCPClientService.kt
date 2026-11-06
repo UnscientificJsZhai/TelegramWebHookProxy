@@ -63,7 +63,7 @@ class MCPClientService internal constructor(
         deadlines,
         {
             Client(
-                Implementation(name = "telegram-webhook-proxy", version = "1.2.0"),
+                Implementation(name = "telegram-webhook-proxy", version = "1.2.1"),
             )
         },
     )

@@ -11,7 +11,7 @@ plugins {
     application
 }
 
-version = "1.2.0"
+version = "1.2.1"
 
 val ktorVersion = "3.6.0"
 val daggerVersion = "2.60.1"

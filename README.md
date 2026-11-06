@@ -72,7 +72,7 @@ Node.js/npm。Docker 构建和运行镜像使用 JDK 26。
 该命令执行后端测试、前端构建、许可证生成和正式 Jar 验证。构建完成后运行 Shadow Jar：
 
 ```bash
-java -jar backend/build/libs/TelegramWebHookProxy-1.2.0-all.jar
+java -jar backend/build/libs/TelegramWebHookProxy-1.2.1-all.jar
 ```
 
 服务默认监听 `0.0.0.0:10178`，并在当前工作目录下读写 `config/`。
