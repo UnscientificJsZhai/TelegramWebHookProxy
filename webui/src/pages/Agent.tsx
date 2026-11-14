@@ -174,7 +174,7 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
                                        onChange={event => set('openAiTranscriptionModel', event.target.value)}
                                        error={transcriptionInvalid} helperText={transcriptionInvalid
                                 ? '请填写不超过 256 个 UTF-8 字节的模型 ID。'
-                                : '聊天模型拒绝语音后使用。可直接填写网关提供的模型 ID。'}/>
+                                : '语音一律先转写，再交给聊天模型。可填写当前接口提供的转写模型 ID。'}/>
                             <Box>
                                 <FormControlLabel label="Fast 模式（优先处理）" control={
                                     <Switch checked={draft.openAiFastMode}

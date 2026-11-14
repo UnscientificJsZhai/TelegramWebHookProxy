@@ -29,14 +29,14 @@ import kotlin.time.Duration.Companion.seconds
 
 class NativeAgentHttpTimeoutTest {
     @Test
-    fun `actual read timeout on an audio rejection is not converted to a fallback decision`() = runBlocking<Unit> {
+    fun `actual response body read timeout propagates to the caller`() = runBlocking<Unit> {
         MockWebServer().use { server ->
             server.start()
             val transport = CancellableOkHttpTransport(OkHttpClient.Builder().readTimeout(75, TimeUnit.MILLISECONDS).build())
             try {
-                server.enqueue(MockResponse.Builder().code(422).body("unavailable").bodyDelay(2, TimeUnit.SECONDS).build())
+                server.enqueue(MockResponse.Builder().body("unavailable").bodyDelay(2, TimeUnit.SECONDS).build())
                 assertFailsWith<SocketTimeoutException> {
-                    transport.execute(Request.Builder().url(server.url("/chat/completions")).build(), inspectAudioRejection = true)
+                    transport.execute(Request.Builder().url(server.url("/chat/completions")).build())
                 }
             } finally {
                 transport.close()

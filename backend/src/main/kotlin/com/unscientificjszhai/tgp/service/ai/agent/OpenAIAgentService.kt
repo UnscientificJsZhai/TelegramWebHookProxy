@@ -464,8 +464,8 @@ class OpenAIAgentService @Inject internal constructor(
     /**
      * 向当前会话发送文本和媒体数据，并返回模型最终回复。
      *
-     * 图像与支持的语音以内联原始字节发送。仅首次聊天请求拒绝本条音频时，转写后发起一次文本聊天。
-     * 工具续轮不会重试；只有最终成功时才提交整个回合的历史。
+     * 语音先上传转写，再将转写文本、配文和图像交给聊天模型。聊天请求不包含音频。
+     * 只有最终成功时才提交整个回合的历史；转写或聊天失败均不会重试本轮工具。
      */
     override suspend fun sendMessage(text: String?, mediaData: List<MediaData>): String = sessionMutex.withLock {
         check(!closed) { "OpenAI client is closed." }
@@ -479,44 +479,35 @@ class OpenAIAgentService @Inject internal constructor(
         val contentParts = mutableListOf<ChatCompletionContentPart>()
         val audioInputs = mutableListOf<Pair<OpenAIAudioFormat, ByteArray>>()
         checkMessageTextSize(text)
-        if (!text.isNullOrBlank()) contentParts.add(openAITextPart(text))
-
-        var inlineMediaBytes = 0
+        var mediaBytes = 0
         for ((data, mimeType) in mediaData) {
             val normalized = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
             val audioFormat = OpenAIAudioFormat.fromMime(normalized)
             if (audioFormat != null) {
                 if (data.size > MAX_AUDIO_TRANSCRIPTION_BYTES) throw AudioTranscriptionTooLargeException()
-                inlineMediaBytes = reserveInlineMedia(inlineMediaBytes, data.size)
+                mediaBytes = reserveInlineMedia(mediaBytes, data.size)
                 audioInputs.add(audioFormat to data)
-                contentParts.add(audioFormat.contentPart(data))
             } else if (normalized.startsWith("image/")) {
-                inlineMediaBytes = reserveInlineMedia(inlineMediaBytes, data.size)
+                mediaBytes = reserveInlineMedia(mediaBytes, data.size)
                 val url = "data:$normalized;base64,${Base64.getEncoder().encodeToString(data)}"
                 contentParts.add(ChatCompletionContentPart.ofImageUrl(
                     ChatCompletionContentPartImage.builder()
                         .imageUrl(ChatCompletionContentPartImage.ImageUrl.builder().url(url).build()).build(),
                 ))
             } else if (normalized.startsWith("audio/")) {
-                logger.warn("Skipping unsupported direct audio MIME type.")
+                logger.warn("Skipping unsupported audio MIME type.")
             }
         }
-        if (contentParts.isEmpty()) return@withLock ""
+        if (contentParts.isEmpty() && audioInputs.isEmpty() && text.isNullOrBlank()) return@withLock ""
 
         try {
+            val transcripts = audioInputs.map { (format, bytes) -> transcribeAudioLocked(bytes, format, transcriptionModel) }
+            val userText = (listOfNotNull(text?.takeIf(String::isNotBlank)) + transcripts).joinToString("\n\n")
+            checkMessageTextSize(userText)
+            if (userText.isNotBlank()) contentParts.add(0, openAITextPart(userText))
             val routes = functionRouter().refresh()
-            var candidate = prepareOpenAiCandidate(contentParts)
-            val reply = try {
-                performChatLocked(currentClient, candidate, fastMode, routes, firstAudioRequest = audioInputs.isNotEmpty())
-            } catch (rejection: FirstAudioRequestRejected) {
-                currentCoroutineContext().ensureActive()
-                logger.info("OpenAI audio input rejected; status={}, category={}", rejection.status, rejection.category)
-                val transcripts = audioInputs.map { (format, bytes) -> transcribeAudioLocked(bytes, format, transcriptionModel) }
-                val userText = (listOfNotNull(text?.takeIf(String::isNotBlank)) + transcripts).joinToString("\n\n")
-                checkMessageTextSize(userText)
-                candidate = prepareOpenAiCandidate(listOf(openAITextPart(userText)), textHistory = true)
-                performChatLocked(currentClient, candidate, fastMode, routes)
-            }
+            val candidate = prepareOpenAiCandidate(contentParts)
+            val reply = performChatLocked(currentClient, candidate, fastMode, routes)
             currentCoroutineContext().ensureActive()
             history.clear()
             history.addAll(candidate)
@@ -533,7 +524,7 @@ class OpenAIAgentService @Inject internal constructor(
         }
     }
 
-    /** 仅在直传被拒绝后上传本条原始音频，复用同一网关、认证和可取消的传输。 */
+    /** 上传本条原始音频进行转写，复用同一网关、认证和可取消的传输。 */
     private suspend fun transcribeAudioLocked(data: ByteArray, format: OpenAIAudioFormat, model: String): String {
         val transport = rawTransport ?: throw AudioTranscriptionFailedException()
         return try {
@@ -589,9 +580,8 @@ class OpenAIAgentService @Inject internal constructor(
     /** 在候选副本上保留连续系统前缀，并为新的完整回合预留空间。 */
     private fun prepareOpenAiCandidate(
         parts: List<ChatCompletionContentPart>,
-        textHistory: Boolean = false,
     ): MutableList<ChatCompletionMessageParam> {
-        val candidate = if (textHistory) history.mapTo(mutableListOf()) { it.asTextHistory() } else history.toMutableList()
+        val candidate = history.toMutableList()
         normalizeOpenAiCandidate(
             candidate,
             currentTurnStart = null,
@@ -663,7 +653,6 @@ class OpenAIAgentService @Inject internal constructor(
         functionRouteSnapshot: LocalFunctionRouteSnapshot,
         toolCallRounds: Int = 0,
         toolCallsExecuted: Int = 0,
-        firstAudioRequest: Boolean = false,
     ): String {
         val tools = functionRouteSnapshot.providedOpenAIFunctions().map { func ->
             ChatCompletionTool.ofFunction(
@@ -683,7 +672,7 @@ class OpenAIAgentService @Inject internal constructor(
                 }
             }
 
-            else -> executeRawOpenAIChat(currentTransport, params, firstAudioRequest)
+            else -> executeRawOpenAIChat(currentTransport, params)
         }
         val choice = response.choices().firstOrNull()
             ?: throw AgentTurnFailedException("OpenAI 响应未包含 assistant 消息。")
@@ -905,7 +894,6 @@ class OpenAIAgentService @Inject internal constructor(
     private suspend fun executeRawOpenAIChat(
         transport: CancellableOkHttpTransport,
         params: ChatCompletionCreateParams,
-        firstAudioRequest: Boolean,
     ): ChatCompletion {
         val mapper = jsonMapper()
         val request = rawOpenAIRequestBuilder(
@@ -916,23 +904,11 @@ class OpenAIAgentService @Inject internal constructor(
                 mapper.writeValueAsString(params._body()).toRequestBody("application/json; charset=utf-8".toMediaType())
             )
             .build()
-        val response = transport.execute(request, inspectAudioRejection = firstAudioRequest)
-        if (firstAudioRequest) {
-            val category = when (response.statusCode) {
-                413, 415 -> OpenAIAudioRejection.AUDIO
-                400, 422 -> response.audioRejection
-                else -> null
-            }
-            if (category != null && category != OpenAIAudioRejection.OTHER_PARAMETER) {
-                throw FirstAudioRequestRejected(response.statusCode, category)
-            }
-        }
+        val response = transport.execute(request)
         requireOpenAISuccess(response)
         JsonStructureLimits.validateJsonString(response.body)
         return mapper.readValue(response.body, ChatCompletion::class.java)
     }
-
-    private class FirstAudioRequestRejected(val status: Int, val category: OpenAIAudioRejection) : Exception()
 
     private suspend fun listRawOpenAIModels(transport: CancellableOkHttpTransport): List<Model> =
         fetchOpenAIModels(transport, rawOpenAIRequestBuilder("models").get().build())

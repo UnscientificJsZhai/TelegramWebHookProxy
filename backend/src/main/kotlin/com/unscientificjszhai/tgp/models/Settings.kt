@@ -46,7 +46,7 @@ internal const val DEFAULT_OPENAI_TRANSCRIPTION_MODEL = "gpt-transcribe"
  * @property mcpServers 要连接的 MCP 服务器配置；空列表表示不连接 MCP 服务器。
  * @property httpToolSettings 模型 HTTP 工具的受限出站设置；默认禁用且不声明工具。
  * @property openAiFastMode 是否为 OpenAI 聊天请求指定优先处理。关闭时省略服务层级参数。
- * @property openAiTranscriptionModel 直传语音被拒绝后向同一网关请求的转写模型。
+ * @property openAiTranscriptionModel 语音输入向同一网关请求的转写模型。
  */
 @Serializable
 data class AISettings(
