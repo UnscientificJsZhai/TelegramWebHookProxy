@@ -37,6 +37,7 @@ internal fun takeChatRequest(server: MockWebServer): JsonObject {
 internal fun withReadyOpenAiAgent(
     fastMode: Boolean = false,
     model: String = "gateway-chat-alias",
+    reasoningEffort: String = "none",
     test: suspend SkillRepository.(MockWebServer, SettingsChangeCoordinator, DelegatingAgentService) -> Unit,
 ) = runBlocking {
     val directory = Files.createTempDirectory("delegating-agent-retain-history").toFile()
@@ -63,6 +64,7 @@ internal fun withReadyOpenAiAgent(
                     selectedModel = model,
                     agentEnabled = true,
                     openAiFastMode = fastMode,
+                    openAiReasoningEffort = reasoningEffort,
                 )
             )
         )

@@ -1,5 +1,6 @@
 package com.unscientificjszhai.tgp.service
 
+import com.unscientificjszhai.tgp.RELEASE_1_2_0_SETTINGS_JSON
 import com.unscientificjszhai.tgp.models.*
 import com.unscientificjszhai.tgp.service.ai.agent.ModelSwitchBarrier
 import com.unscientificjszhai.tgp.utils.*
@@ -22,20 +23,25 @@ class SettingsChangeCoordinatorTest {
     }
 
     @Test
-    fun `legacy and versioned AI settings retain their historical transcription and Fast defaults`() {
-        val payload = """{"ai":{"provider":"OPENAI","selectedModel":"third-party-model"}}"""
+    fun `settings from release 1_2_0 retain voice behavior and receive new field defaults`() {
+        val payload = RELEASE_1_2_0_SETTINGS_JSON
         for (document in listOf(payload, """{"schemaVersion":1,"data":$payload}""")) {
             val file = File(tempDirectory, "settings.json").apply { writeText(document) }
             val settings = SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier())
-            val old = AISettings(provider = AIProvider.OPENAI, selectedModel = "third-party-model",
+            val old = AISettings(provider = AIProvider.OPENAI, openAiApiKey = "test-key",
+                openAiBaseUrl = "https://gateway.example/v1", selectedModel = "third-party-model",
                 openAiFastMode = false, openAiTranscriptionModel = "gpt-4o-mini-transcribe")
             assertEquals(old, settings.settingsFlow.value.ai)
+            assertEquals("none", settings.settingsFlow.value.ai?.openAiReasoningEffort)
             assertEquals(document, file.readText())
             settings.updateSettings { it.copy(chatId = "saved") }
             assertEquals(old, SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier()).settingsFlow.value.ai)
             settings.updateSettings { it.copy(ai = it.ai!!.copy(openAiTranscriptionModel = " gateway/asr ")) }
             assertEquals("gateway/asr", SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier())
                 .settingsFlow.value.ai?.openAiTranscriptionModel)
+            settings.updateSettings { it.copy(ai = it.ai!!.copy(openAiReasoningEffort = "   ")) }
+            assertEquals("", SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier())
+                .settingsFlow.value.ai?.openAiReasoningEffort)
         }
     }
 

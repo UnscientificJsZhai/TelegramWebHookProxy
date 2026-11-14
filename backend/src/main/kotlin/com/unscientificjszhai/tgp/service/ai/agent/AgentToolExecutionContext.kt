@@ -1,6 +1,7 @@
 package com.unscientificjszhai.tgp.service.ai.agent
 
 import com.unscientificjszhai.tgp.models.DEFAULT_OPENAI_TRANSCRIPTION_MODEL
+import com.unscientificjszhai.tgp.models.DEFAULT_OPENAI_REASONING_EFFORT
 import com.unscientificjszhai.tgp.models.HttpToolSettings
 import com.unscientificjszhai.tgp.models.validateHttpToolSettings
 import com.unscientificjszhai.tgp.service.SettingsUpdate
@@ -17,6 +18,7 @@ import kotlin.coroutines.CoroutineContext
  * @property taskAgentChatId 固定的定时任务代理会话；未配置时为 `null`。
  * @property openAiFastMode 本回合的 OpenAI 聊天请求是否使用优先处理。
  * @property openAiTranscriptionModel 本回合音频被拒绝时使用的转写模型。
+ * @property openAiReasoningEffort 本回合的推理强度；空字符串表示省略参数。
  */
 internal class AgentToolExecutionContext private constructor(
     val settingsVersion: Long,
@@ -24,6 +26,7 @@ internal class AgentToolExecutionContext private constructor(
     val taskAgentChatId: String?,
     val openAiFastMode: Boolean,
     val openAiTranscriptionModel: String,
+    val openAiReasoningEffort: String,
 ) : AbstractCoroutineContextElement(Key) {
     internal companion object Key : CoroutineContext.Key<AgentToolExecutionContext> {
         /**
@@ -55,6 +58,7 @@ internal class AgentToolExecutionContext private constructor(
                 taskAgentChatId = settings.ai?.agentChatId,
                 openAiFastMode = settings.ai?.openAiFastMode == true,
                 openAiTranscriptionModel = settings.ai?.openAiTranscriptionModel ?: DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
+                openAiReasoningEffort = settings.ai?.openAiReasoningEffort ?: DEFAULT_OPENAI_REASONING_EFFORT,
             )
         }
     }

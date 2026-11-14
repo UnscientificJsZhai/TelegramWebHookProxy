@@ -42,6 +42,19 @@ describe('OpenAI Fast 模式', () => {
         const markup = renderAgent({...DEFAULT_AI_SETTINGS, provider: 'GEMINI', openAiFastMode: true});
         expect(markup).not.toContain('Fast 模式（优先处理）');
         expect(markup).not.toContain('语音转写模型');
+        expect(markup).not.toContain('推理强度（reasoning_effort）');
+    });
+});
+
+describe('推理强度', () => {
+    it.each(['none', '', 'provider-specific'])('在独立输入框中回显 %s，允许留空且不创建草稿', openAiReasoningEffort => {
+        const markup = renderAgent({...DEFAULT_AI_SETTINGS, provider: 'OPENAI', openAiReasoningEffort});
+        const id = markup.match(/<label\b[^>]*for="([^"]+)"[^>]*>推理强度（reasoning_effort）<\/label>/)?.[1];
+        expect(id).toBeDefined();
+        const input = markup.match(/<input\b[^>]*>/g)?.find(input => input.includes(`id="${id}"`));
+        expect(input).toContain(`value="${openAiReasoningEffort}"`);
+        expect(input).not.toMatch(/\brequired(?:=|\s|>)/);
+        expect(markup).not.toContain('有未保存修改');
     });
 });
 

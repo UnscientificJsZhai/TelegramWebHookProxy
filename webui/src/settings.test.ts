@@ -15,6 +15,13 @@ describe('分区配置保存', () => {
         expect(buildAiPatch(saved, {selectedModel: 'example-model'})).toEqual({ai: {selectedModel: 'example-model'}});
     });
 
+    it('显式清空推理强度时保留空字符串并仅更新此字段', () => {
+        const settings = normalizeSettings({telegramToken: '', chatId: '', proxy: null,
+            ai: {...DEFAULT_AI_SETTINGS, openAiReasoningEffort: ''}});
+        expect(settings.ai?.openAiReasoningEffort).toBe('');
+        expect(buildAiPatch(DEFAULT_AI_SETTINGS, {openAiReasoningEffort: ''})).toEqual({ai: {openAiReasoningEffort: ''}});
+    });
+
     it('读取配置时补齐 AI 缺省属性并规范化代理凭据', () => {
         const partialAi = {
             provider: 'OPENAI',
@@ -35,6 +42,7 @@ describe('分区配置保存', () => {
             ...DEFAULT_AI_SETTINGS,
             ...partialAi,
             openAiFastMode: false,
+            openAiReasoningEffort: 'none',
             mcpServers: [],
             httpToolSettings: DEFAULT_AI_SETTINGS.httpToolSettings,
         });

@@ -474,6 +474,8 @@ class OpenAIAgentService @Inject internal constructor(
         val turn = currentCoroutineContext()[AgentToolExecutionContext]
         val aiSettings = settingsChangeCoordinator.settingsFlow.value.ai
         val fastMode = turn?.openAiFastMode ?: (aiSettings?.openAiFastMode == true)
+        val reasoningEffort = turn?.openAiReasoningEffort ?: aiSettings?.openAiReasoningEffort
+            ?: DEFAULT_OPENAI_REASONING_EFFORT
         val transcriptionModel = turn?.openAiTranscriptionModel ?: aiSettings?.openAiTranscriptionModel
             ?: DEFAULT_OPENAI_TRANSCRIPTION_MODEL
         val contentParts = mutableListOf<ChatCompletionContentPart>()
@@ -507,7 +509,7 @@ class OpenAIAgentService @Inject internal constructor(
             if (userText.isNotBlank()) contentParts.add(0, openAITextPart(userText))
             val routes = functionRouter().refresh()
             val candidate = prepareOpenAiCandidate(contentParts)
-            val reply = performChatLocked(currentClient, candidate, fastMode, routes)
+            val reply = performChatLocked(currentClient, candidate, fastMode, reasoningEffort, routes)
             currentCoroutineContext().ensureActive()
             history.clear()
             history.addAll(candidate)
@@ -650,6 +652,7 @@ class OpenAIAgentService @Inject internal constructor(
         client: OpenAIClient?,
         tentativeHistory: MutableList<ChatCompletionMessageParam>,
         fastMode: Boolean,
+        reasoningEffort: String,
         functionRouteSnapshot: LocalFunctionRouteSnapshot,
         toolCallRounds: Int = 0,
         toolCallsExecuted: Int = 0,
@@ -662,7 +665,7 @@ class OpenAIAgentService @Inject internal constructor(
             )
         }
 
-        val params = createChatCompletionParams(tools, tentativeHistory, fastMode)
+        val params = createChatCompletionParams(tools, tentativeHistory, fastMode, reasoningEffort)
 
         val response = when (val currentTransport = rawTransport) {
             null -> {
@@ -705,6 +708,7 @@ class OpenAIAgentService @Inject internal constructor(
                     client,
                     tentativeHistory,
                     fastMode,
+                    reasoningEffort,
                     functionRouteSnapshot,
                     toolCallRounds + 1,
                     toolCallsExecuted + validatedToolCalls.size,
@@ -866,6 +870,7 @@ class OpenAIAgentService @Inject internal constructor(
         tools: List<ChatCompletionTool>,
         historySnapshot: List<ChatCompletionMessageParam>,
         fastMode: Boolean,
+        reasoningEffort: String,
     ): ChatCompletionCreateParams {
         val paramsBuilder = ChatCompletionCreateParams.builder()
             .model(ChatModel.of(currentModel))
@@ -879,8 +884,8 @@ class OpenAIAgentService @Inject internal constructor(
             paramsBuilder.tools(tools)
         }
 
-        if (currentModel.startsWith("gpt-5.6")) {
-            paramsBuilder.reasoningEffort(ReasoningEffort.NONE)
+        reasoningEffort.trim().takeIf { it.isNotEmpty() }?.let {
+            paramsBuilder.reasoningEffort(ReasoningEffort.of(it))
         }
 
         return paramsBuilder.build()

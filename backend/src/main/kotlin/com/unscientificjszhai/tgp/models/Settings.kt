@@ -28,6 +28,7 @@ data class AppSettings(
 )
 
 internal const val DEFAULT_OPENAI_TRANSCRIPTION_MODEL = "gpt-transcribe"
+internal const val DEFAULT_OPENAI_REASONING_EFFORT = "none"
 
 /**
  * AI 服务及代理功能的持久化设置。
@@ -47,6 +48,7 @@ internal const val DEFAULT_OPENAI_TRANSCRIPTION_MODEL = "gpt-transcribe"
  * @property httpToolSettings 模型 HTTP 工具的受限出站设置；默认禁用且不声明工具。
  * @property openAiFastMode 是否为 OpenAI 聊天请求指定优先处理。关闭时省略服务层级参数。
  * @property openAiTranscriptionModel 语音输入向同一网关请求的转写模型。
+ * @property openAiReasoningEffort OpenAI 聊天请求的推理强度；空字符串表示省略 reasoning_effort 字段。
  */
 @Serializable
 data class AISettings(
@@ -64,6 +66,7 @@ data class AISettings(
     val httpToolSettings: HttpToolSettings = HttpToolSettings(),
     val openAiFastMode: Boolean = false,
     val openAiTranscriptionModel: String = DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
+    val openAiReasoningEffort: String = DEFAULT_OPENAI_REASONING_EFFORT,
 )
 
 /**
@@ -311,6 +314,7 @@ internal fun validateAppSettingsResourceLimits(settings: AppSettings) {
         require(ai.openAiTranscriptionModel.isNotBlank() && ai.openAiTranscriptionModel.utf8ByteSize() <= 256) {
             "语音转写模型不能为空且不能超过 256 字节。"
         }
+        require(ai.openAiReasoningEffort.utf8ByteSize() <= 64) { "推理强度不能超过 64 字节。" }
         require(ai.agentChatId.utf8ByteSize() <= 64) { "代理聊天标识不能超过 64 字节。" }
         require(ai.globalContext.utf8ByteSize() <= 64 * 1024) { "全局上下文不能超过 64 KiB。" }
     }

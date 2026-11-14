@@ -1,5 +1,6 @@
 package com.unscientificjszhai.tgp.modules
 
+import com.unscientificjszhai.tgp.RELEASE_1_2_0_SETTINGS_JSON
 import com.unscientificjszhai.tgp.models.*
 import com.unscientificjszhai.tgp.service.SettingsChangeCoordinator
 import com.unscientificjszhai.tgp.service.replaceSettingsForTest
@@ -1437,7 +1438,7 @@ class APIModuleTest {
         }
 
     @Test
-    fun `transcription model supports new defaults custom IDs old clients and revision conflicts`() = withTestApi { repository, _, file ->
+    fun `transcription model supports custom IDs and revision conflicts`() = withTestApi { repository, _, file ->
         val key = "openAiTranscriptionModel"
         suspend fun write(method: HttpMethod, body: JsonObject, etag: String? = null) =
             client.request("/api/settings") {
@@ -1449,25 +1450,11 @@ class APIModuleTest {
         fun patch(value: JsonElement) = buildJsonObject { putJsonObject("ai") { put(key, value) } }
         val ai = AISettings(provider = AIProvider.OPENAI, openAiBaseUrl = "https://gateway.example/v1")
         val full = completeSettingsJson.encodeToJsonElement(AppSettings(ai = ai)).jsonObject
-        val oldAi = JsonObject(full.getValue("ai").jsonObject - key)
-        val oldFull = JsonObject(full + ("ai" to oldAi))
-
-        for (method in listOf(HttpMethod.Put, HttpMethod.Post, HttpMethod.Patch)) {
-            repository.replaceSettingsForTest(AppSettings())
-            val response = write(method, oldFull)
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals("gpt-transcribe", repository.settingsFlow.value.ai?.openAiTranscriptionModel)
-        }
+        repository.replaceSettingsForTest(AppSettings(ai = ai))
         val revision = currentSettingsETag()
         val alias = "语".repeat(85) + "a" // 正好 256 个 UTF-8 字节。
         assertEquals(HttpStatusCode.OK, write(HttpMethod.Patch, patch(JsonPrimitive("  $alias  ")), revision).status)
-        assertEquals(HttpStatusCode.PreconditionFailed, write(HttpMethod.Put, oldFull, revision).status)
-        for (method in listOf(HttpMethod.Put, HttpMethod.Post, HttpMethod.Patch)) {
-            val response = write(method, oldFull)
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals(JsonPrimitive(alias), Json.parseToJsonElement(response.bodyAsText()).jsonObject
-                .getValue("ai").jsonObject[key])
-        }
+        assertEquals(HttpStatusCode.PreconditionFailed, write(HttpMethod.Put, full, revision).status)
         val savedRevision = currentSettingsETag()
         for (invalid in listOf(JsonNull, JsonPrimitive(123), JsonPrimitive("   "), JsonPrimitive(alias + "b"))) {
             assertEquals(HttpStatusCode.BadRequest, write(HttpMethod.Patch, patch(invalid)).status)
@@ -1475,6 +1462,62 @@ class APIModuleTest {
         assertEquals(savedRevision, currentSettingsETag())
         assertEquals(alias, SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier()).settingsFlow.value.ai?.openAiTranscriptionModel)
     }
+
+    @Test
+    fun `reasoning effort accepts empty and custom strings and persists across unrelated saves`() =
+        withTestApi { repository, _, file ->
+            repository.replaceSettingsForTest(AppSettings(ai = AISettings(provider = AIProvider.OPENAI)))
+            suspend fun patchAi(field: String, value: JsonElement) = client.patch("/api/settings") {
+                header(HttpHeaders.IfMatch, currentSettingsETag())
+                contentType(ContentType.Application.Json)
+                setBody(buildJsonObject { putJsonObject("ai") { put(field, value) } }.toString())
+            }
+            for ((input, expected) in listOf(" high " to "high", " provider-specific " to "provider-specific",
+                "界".repeat(21) + "a" to "界".repeat(21) + "a", "   " to "")) {
+                assertEquals(HttpStatusCode.OK, patchAi("openAiReasoningEffort", JsonPrimitive(input)).status)
+                assertEquals(HttpStatusCode.OK, patchAi("globalContext", JsonPrimitive("updated")).status)
+                assertEquals(expected, repository.settingsFlow.value.ai?.openAiReasoningEffort)
+                assertEquals(expected, SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier())
+                    .settingsFlow.value.ai?.openAiReasoningEffort)
+                val saved = Json.parseToJsonElement(client.get("/api/settings").bodyAsText()).jsonObject
+                assertEquals(JsonPrimitive(expected), saved.getValue("ai").jsonObject["openAiReasoningEffort"])
+            }
+            val revision = currentSettingsETag()
+            for (invalid in listOf(JsonNull, JsonPrimitive(1), JsonPrimitive(false), JsonArray(emptyList()),
+                JsonPrimitive("界".repeat(22)))) {
+                assertEquals(HttpStatusCode.BadRequest, patchAi("openAiReasoningEffort", invalid).status)
+            }
+            assertEquals(revision, currentSettingsETag())
+        }
+
+    @Test
+    fun `release 1_2_0 settings requests support all new fields being absent together`() =
+        withTestApi { repository, _, _ ->
+            val releaseSettings = completeSettingsJson.decodeFromString<AppSettings>(RELEASE_1_2_0_SETTINGS_JSON)
+            for (method in listOf(HttpMethod.Put, HttpMethod.Post, HttpMethod.Patch)) {
+                for (existing in listOf(false, true)) {
+                    val ai = releaseSettings.ai!!.copy(
+                        openAiFastMode = true,
+                        openAiTranscriptionModel = "gateway/asr",
+                        openAiReasoningEffort = "high",
+                    )
+                    repository.replaceSettingsForTest(if (existing) releaseSettings.copy(ai = ai) else AppSettings())
+                    val response = client.request("/api/settings") {
+                        this.method = method
+                        header(HttpHeaders.IfMatch, currentSettingsETag())
+                        contentType(ContentType.Application.Json)
+                        setBody(RELEASE_1_2_0_SETTINGS_JSON)
+                    }
+                    assertEquals(HttpStatusCode.OK, response.status)
+                    val saved = repository.settingsFlow.value.ai!!
+                    // 旧版完整替换按默认值补齐新增参数；PATCH 仍只修改明确提供的字段。
+                    val retainsPatchFields = existing && method == HttpMethod.Patch
+                    assertEquals(retainsPatchFields, saved.openAiFastMode)
+                    assertEquals(if (retainsPatchFields) "high" else "none", saved.openAiReasoningEffort)
+                    assertEquals(if (existing) "gateway/asr" else "gpt-transcribe", saved.openAiTranscriptionModel)
+                }
+            }
+        }
 
     /** 验证兼容 POST 仍使用与 PUT 相同的完整严格设置契约。 */
     @Test
@@ -1491,28 +1534,6 @@ class APIModuleTest {
             assertNotNull(headers[HttpHeaders.ETag])
         }
         assertEquals(requested, repository.settingsFlow.value)
-    }
-
-    @Test
-    fun `legacy full settings without Fast mode replace the saved flag with false`() = withTestApi { repository, _, _ ->
-        val ai = AISettings(provider = AIProvider.OPENAI, selectedModel = "third-party-model")
-        val expected = AppSettings(ai = ai)
-        val complete = completeSettingsJson.encodeToJsonElement(expected).jsonObject
-        val legacyAi = JsonObject(complete.getValue("ai").jsonObject - "openAiFastMode")
-        val legacy = JsonObject(complete + ("ai" to legacyAi))
-        for (method in listOf(HttpMethod.Put, HttpMethod.Post)) {
-            repository.replaceSettingsForTest(expected.copy(ai = ai.copy(openAiFastMode = true)))
-            val response = client.request("/api/settings") {
-                this.method = method
-                header(HttpHeaders.IfMatch, currentSettingsETag())
-                contentType(ContentType.Application.Json)
-                setBody(legacy.toString())
-            }
-            assertEquals(HttpStatusCode.OK, response.status)
-            val saved = Json.parseToJsonElement(response.bodyAsText()).jsonObject.getValue("ai").jsonObject
-            assertEquals(JsonPrimitive(false), saved["openAiFastMode"])
-            assertEquals(expected, repository.settingsFlow.value)
-        }
     }
 
     @Test

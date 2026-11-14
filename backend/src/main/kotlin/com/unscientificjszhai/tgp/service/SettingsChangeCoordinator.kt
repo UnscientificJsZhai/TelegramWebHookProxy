@@ -203,7 +203,10 @@ class SettingsChangeCoordinator @Inject constructor(
 
         val proposed = transform(previousSettings)
         val settings = proposed.ai?.let { ai ->
-            proposed.copy(ai = ai.copy(openAiTranscriptionModel = ai.openAiTranscriptionModel.trim()))
+            proposed.copy(ai = ai.copy(
+                openAiTranscriptionModel = ai.openAiTranscriptionModel.trim(),
+                openAiReasoningEffort = ai.openAiReasoningEffort.trim(),
+            ))
         } ?: proposed
         if (hasHistoricalInvalidAccessControl && !replacesHistoricalInvalidAccessControl) {
             throw HistoricalInvalidAccessControlException()
@@ -504,6 +507,7 @@ private fun AppSettings.requiresAgentLifecycleBarrier(previous: AppSettings): Bo
     // 让下一回合等待新设置发布，已就绪的 OpenAI 会话可以直接复用。
     val openAiTurnSettingsChanged = aiSettings?.provider == AIProvider.OPENAI &&
             (previousAi?.openAiFastMode != aiSettings.openAiFastMode ||
+                    previousAi.openAiReasoningEffort != aiSettings.openAiReasoningEffort ||
                     previousAi.openAiTranscriptionModel != aiSettings.openAiTranscriptionModel)
     val agentEnabledChanged = (previousAi?.agentEnabled ?: false) != (aiSettings?.agentEnabled ?: false)
     val agentChatIdChanged = previousAi?.agentChatId != aiSettings?.agentChatId

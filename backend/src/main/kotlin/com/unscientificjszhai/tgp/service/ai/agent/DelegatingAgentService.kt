@@ -358,6 +358,7 @@ class DelegatingAgentService @Inject internal constructor(
                 openAiBaseUrl = "",
                 openAiFastMode = false,
                 openAiTranscriptionModel = DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
+                openAiReasoningEffort = DEFAULT_OPENAI_REASONING_EFFORT,
                 autoCleanContextIntervalMinutes = 0,
                 silentContextCleanup = false,
             ),

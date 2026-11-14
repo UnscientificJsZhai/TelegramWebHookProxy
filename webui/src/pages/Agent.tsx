@@ -78,6 +78,9 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
     };
     const credentialsDirty = (Object.keys(credentials) as (keyof typeof credentials)[]).some(key => draft[key] !== baseline[key]);
     const fastModeDirty = draft.openAiFastMode !== baseline.openAiFastMode;
+    const reasoningEffort = draft.openAiReasoningEffort.trim();
+    const reasoningDirty = draft.provider === 'OPENAI' && draft.openAiReasoningEffort !== baseline.openAiReasoningEffort;
+    const reasoningInvalid = draft.provider === 'OPENAI' && utf8Length(reasoningEffort) > 64;
     const transcriptionModel = draft.openAiTranscriptionModel.trim();
     const transcriptionDirty = draft.provider === 'OPENAI' && draft.openAiTranscriptionModel !== baseline.openAiTranscriptionModel;
     const transcriptionInvalid = draft.provider === 'OPENAI' && (!transcriptionModel || utf8Length(transcriptionModel) > 256);
@@ -87,7 +90,7 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
         value: selectedModel,
         dirty: modelDirty
     } = resolveModelSelection(modelDraft, baseline.selectedModel, models.currentModel);
-    const dirty = credentialsDirty || fastModeDirty || transcriptionDirty || policyDirty || modelDirty;
+    const dirty = credentialsDirty || fastModeDirty || reasoningDirty || transcriptionDirty || policyDirty || modelDirty;
     const intervalValid = /^(0|[1-9]\d*)$/.test(interval) && Number(interval) <= 2147483647;
     const contextBytes = utf8Length(draft.globalContext);
     const keyBytes = utf8Length(draft.provider === 'GEMINI' ? draft.geminiApiKey : draft.openAiApiKey);
@@ -175,6 +178,11 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
                                        error={transcriptionInvalid} helperText={transcriptionInvalid
                                 ? '请填写不超过 256 个 UTF-8 字节的模型 ID。'
                                 : '语音一律先转写，再交给聊天模型。可填写当前接口提供的转写模型 ID。'}/>
+                            <TextField label="推理强度（reasoning_effort）" value={draft.openAiReasoningEffort}
+                                       onChange={event => set('openAiReasoningEffort', event.target.value)}
+                                       error={reasoningInvalid} helperText={reasoningInvalid
+                                ? '推理强度不能超过 64 个 UTF-8 字节。'
+                                : '默认 none（关闭推理）。留空不发送此字段；其他值须由当前接口和模型支持。保存后从下一回合生效。'}/>
                             <Box>
                                 <FormControlLabel label="Fast 模式（优先处理）" control={
                                     <Switch checked={draft.openAiFastMode}
@@ -188,14 +196,15 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
                         <Alert severity="info">更换提供商或当前 API 密钥并保存后，服务端会清空已选模型。请先保存凭据，再从下方列表选择模型，或在
                             Telegram 私聊中发送 /model 选择。</Alert>
                     </Stack>
-                    <SaveButton label="保存服务凭据" changed={credentialsDirty || fastModeDirty || transcriptionDirty} disabled={disabled}
+                    <SaveButton label="保存服务凭据" changed={credentialsDirty || fastModeDirty || reasoningDirty || transcriptionDirty} disabled={disabled}
                                 saving={saving === 'credentials'}
                                 onSave={() => void saveGroup({
                                     ...(credentialsDirty ? credentials : {}),
                                     ...(fastModeDirty ? {openAiFastMode: draft.openAiFastMode} : {}),
+                                    ...(reasoningDirty ? {openAiReasoningEffort: reasoningEffort} : {}),
                                     ...(transcriptionDirty ? {openAiTranscriptionModel: transcriptionModel} : {}),
                                 }, 'credentials')}
-                                invalid={keyBytes > 512 || utf8Length(draft.openAiBaseUrl) > 2048 || transcriptionInvalid}/>
+                                invalid={keyBytes > 512 || utf8Length(draft.openAiBaseUrl) > 2048 || reasoningInvalid || transcriptionInvalid}/>
                 </SectionCard>
                 <SectionCard title="模型名称" icon={<PsychologyOutlined/>}
                              action={<Typography variant="caption" color="text.secondary">独立保存</Typography>}>

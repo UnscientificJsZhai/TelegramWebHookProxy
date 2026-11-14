@@ -112,7 +112,7 @@ class SettingsStore private constructor(
     }
 }
 
-/** 仅在解码磁盘上的旧 AI 配置时沿用原转写模型，v0 与 v1 封套使用相同规则。 */
+/** 1.2.0 尚无转写模型字段，但语音已固定使用 gpt-4o-mini-transcribe；升级时保留该行为。 */
 private object StoredAppSettingsSerializer : JsonTransformingSerializer<AppSettings>(AppSettings.serializer()) {
     override fun transformDeserialize(element: JsonElement): JsonElement {
         val root = element as? JsonObject ?: return element

@@ -365,13 +365,12 @@ private suspend fun ApplicationCall.respondApiInputError(message: String) {
 private val APP_SETTINGS_FIELDS = setOf("telegramToken", "chatId", "proxy", "ai", "accessControl")
 private val CHAT_SETTINGS_FIELDS = setOf("chatId")
 private val PROXY_SETTINGS_FIELDS = setOf("host", "port", "type", "username", "password")
-private val AI_SETTINGS_FIELDS = setOf(
+// 完整替换请求以最近发行版 1.2.0 的字段集合为必填基线。
+private val AI_SETTINGS_FIELDS_1_2_0 = setOf(
     "provider",
     "geminiApiKey",
     "openAiApiKey",
     "openAiBaseUrl",
-    "openAiFastMode",
-    "openAiTranscriptionModel",
     "selectedModel",
     "agentEnabled",
     "agentChatId",
@@ -380,6 +379,9 @@ private val AI_SETTINGS_FIELDS = setOf(
     "silentContextCleanup",
     "mcpServers",
     "httpToolSettings",
+)
+private val AI_SETTINGS_FIELDS = AI_SETTINGS_FIELDS_1_2_0 + setOf(
+    "openAiFastMode", "openAiTranscriptionModel", "openAiReasoningEffort",
 )
 private val MCP_SERVER_FIELDS = setOf("name", "url", "headers")
 private val HTTP_TOOL_SETTINGS_FIELDS = setOf("enabled", "targets", "requestTimeoutMillis", "maxConcurrentRequests")
@@ -599,7 +601,7 @@ private fun JsonObject.validateCompleteProxySettings() {
 }
 
 private fun JsonObject.validateCompleteAiSettings() {
-    require(keys.containsAll(AI_SETTINGS_FIELDS - setOf("openAiFastMode", "openAiTranscriptionModel")))
+    require(keys.containsAll(AI_SETTINGS_FIELDS_1_2_0))
     getValue("httpToolSettings").requireJsonObject().requireExactKeys(HTTP_TOOL_SETTINGS_FIELDS)
     validateAiSettingsFields()
 }
@@ -644,7 +646,7 @@ private fun JsonObject.validateAiSettingsFields() {
             "openAiFastMode" -> require(
                 value is JsonPrimitive && !value.isString && value.content.toBooleanStrictOrNull() != null
             )
-            "openAiTranscriptionModel" -> require(value is JsonPrimitive && value.isString)
+            "openAiTranscriptionModel", "openAiReasoningEffort" -> require(value is JsonPrimitive && value.isString)
             "mcpServers" -> value.requireJsonArray().forEach { it.requireJsonObject().validateCompleteMcpServer() }
             "httpToolSettings" -> value.requireJsonObject().validateHttpToolSettingsPatch()
             else -> value.requireNonNullJsonValue()
