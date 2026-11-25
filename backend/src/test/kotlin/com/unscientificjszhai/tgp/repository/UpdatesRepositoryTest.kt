@@ -1391,4 +1391,131 @@ class UpdatesRepositoryTest {
         assertEquals(prepared, UpdatesRepository(file).getPendingTelegramReplies("100").single())
     }
 
+    /** 验证所有历史格式 updates.json 在缺少 pendingProactiveMessages 字段时均可平滑升级并入队主动消息。 */
+    @Test
+    fun `legacy and v1 updates snapshots without pendingProactiveMessages load and enqueue cleanly`() {
+        val tokenFp = telegramTokenOutboxFingerprint("100:secret-token")
+        assertEquals(64, tokenFp.length)
+        assertFalse(tokenFp.contains("secret-token"))
+
+        // 1. v0 数组格式
+        val legacyArrayFile = tempDirectory.resolve("proactive-legacy-array.json")
+        legacyArrayFile.writeText("""[{"id":"chat-1","title":"Legacy","type":"private"}]""")
+        val repoFromArray = UpdatesRepository(legacyArrayFile)
+        assertTrue(repoFromArray.getPendingProactiveMessages("100").isEmpty())
+        assertTrue(
+            repoFromArray.enqueueProactiveTelegramMessage(
+                "100",
+                PendingProactiveTelegramMessage(
+                    messageId = "task-msg-1",
+                    chatId = "chat-1",
+                    tokenFingerprint = tokenFp,
+                    text = "scheduled result",
+                ),
+            ),
+        )
+        assertEquals("task-msg-1", UpdatesRepository(legacyArrayFile).getPendingProactiveMessages("100").single().messageId)
+
+        // 2. v0 单机器人根对象（无 bots 包裹）
+        val legacyObjectFile = tempDirectory.resolve("proactive-legacy-object.json")
+        legacyObjectFile.writeText("""{"chats":[{"id":"chat-1","title":"Obj","type":"private"}],"lastUpdateId":0}""")
+        val repoFromObject = UpdatesRepository(legacyObjectFile)
+        assertEquals(0L, repoFromObject.getData("100").lastUpdateId)
+        assertTrue(repoFromObject.getPendingProactiveMessages("100").isEmpty())
+
+        // 3. v0 多机器人 bots 根对象（不含 pendingProactiveMessages）
+        val legacyBotsFile = tempDirectory.resolve("proactive-legacy-bots.json")
+        legacyBotsFile.writeText(
+            """{"bots":{"100":{"chats":[],"lastUpdateId":5,"pendingTelegramReplies":[]}},"chatRecency":{},"chatRecencyClock":0}""",
+        )
+        val repoFromBots = UpdatesRepository(legacyBotsFile)
+        assertEquals(5L, repoFromBots.getData("100").lastUpdateId)
+        assertTrue(repoFromBots.getPendingProactiveMessages("100").isEmpty())
+
+        // 4. VERSIONED_V1 封套格式（旧版写入，无 pendingProactiveMessages）
+        val v1File = tempDirectory.resolve("proactive-v1-envelope.json")
+        v1File.writeText(
+            """{"schemaVersion":1,"data":{"bots":{"100":{"chats":[],"lastUpdateId":9}},"chatRecency":{},"chatRecencyClock":0}}""",
+        )
+        val repoFromV1 = UpdatesRepository(v1File)
+        assertEquals(9L, repoFromV1.getData("100").lastUpdateId)
+        assertTrue(repoFromV1.getPendingProactiveMessages("100").isEmpty())
+
+        // 5. 损坏的 pendingProactiveMessages 类型必须被 protectedOptionalPaths 拦截报错，绝不静默清空
+        val corruptProtectedFile = tempDirectory.resolve("proactive-corrupt-protected.json")
+        corruptProtectedFile.writeText(
+            """{"schemaVersion":1,"data":{"bots":{"100":{"chats":[],"lastUpdateId":9,"pendingProactiveMessages":"not-a-list"}},"chatRecency":{},"chatRecencyClock":0}}""",
+        )
+        assertFailsWith<IllegalStateException> { UpdatesRepository(corruptProtectedFile) }
+    }
+
+    /** 验证主动消息在 lastUpdateId 为 0 时可入队，且分片推进、429 退避、富文本降级、CAS 与删除满足不变量。 */
+    @Test
+    fun `proactive outbox lifecycle supports zero lastUpdateId rich plan cas and capacity bounds`() {
+        val file = tempDirectory.resolve("proactive-lifecycle.json")
+        val repository = UpdatesRepository(file)
+        val tokenFp = telegramTokenOutboxFingerprint("100:token-alpha")
+        val fullText = "**Header**\n\n" + "x".repeat(4100)
+        val plan = TelegramRichTextChunks.plan(fullText)
+        val initial = PendingProactiveTelegramMessage(
+            messageId = "sched-1",
+            chatId = "chat-42",
+            tokenFingerprint = tokenFp,
+            text = fullText,
+            deliveryPlan = plan,
+        )
+
+        assertEquals(0L, repository.getData("100").lastUpdateId)
+        assertTrue(repository.enqueueProactiveTelegramMessage("100", initial))
+        // 重复 messageId 幂等拒绝
+        assertFalse(repository.enqueueProactiveTelegramMessage("100", initial))
+
+        val prepared = requireNotNull(repository.preparePendingProactiveMessageDelivery("100", "sched-1"))
+        assertEquals(1, prepared.deliveryAttempts)
+
+        // 429 限流退避会回退 attempt 并设置延迟时间，未到期前 prepare 返回 null
+        val futureMillis = System.currentTimeMillis() + 60_000L
+        assertTrue(repository.deferRateLimitedPendingProactiveMessage("100", prepared, futureMillis))
+        assertNull(repository.preparePendingProactiveMessageDelivery("100", "sched-1"))
+
+        // 清除延迟后重新 prepare 并模拟首段富文本 400 降级为 PLAIN_FALLBACK
+        val deferred = repository.getPendingProactiveMessages("100").single()
+        assertTrue(repository.replacePendingProactiveMessage("100", deferred, deferred.copy(nextDeliveryAtEpochMillis = 0)))
+        val rePrepared = requireNotNull(repository.preparePendingProactiveMessageDelivery("100", "sched-1"))
+        val plainFallback = rePrepared.copy(
+            deliveryStage = TelegramReplyDeliveryStage.PLAIN_FALLBACK,
+            plainFallbackStart = 0,
+            deliveryAttempts = 0,
+            permanentRejectionCount = 0,
+        )
+        assertTrue(repository.replacePendingProactiveMessage("100", rePrepared, plainFallback))
+
+        // 旧快照 CAS 推进必须失败
+        assertFalse(repository.advancePendingProactiveMessageDelivery("100", rePrepared))
+
+        // 逐片推进直到全部完成自动移除
+        while (repository.getPendingProactiveMessages("100").isNotEmpty()) {
+            val step = requireNotNull(repository.preparePendingProactiveMessageDelivery("100", "sched-1"))
+            assertTrue(repository.advancePendingProactiveMessageDelivery("100", step))
+        }
+        assertTrue(UpdatesRepository(file).getPendingProactiveMessages("100").isEmpty())
+
+        // 验证主动移除与 FALLBACK 累计失败丢弃
+        val second = PendingProactiveTelegramMessage(
+            messageId = "sched-2",
+            chatId = "chat-42",
+            tokenFingerprint = tokenFp,
+            text = "short text",
+        )
+        assertTrue(repository.enqueueProactiveTelegramMessage("100", second))
+        val fallbackMsg = second.copy(deliveryStage = TelegramReplyDeliveryStage.FALLBACK, deliveryAttempts = 1)
+        assertTrue(repository.replacePendingProactiveMessage("100", second, fallbackMsg))
+        assertEquals(
+            FallbackFailureCommitResult.RETAINED,
+            repository.recordPendingProactiveMessageFallbackFailure("100", fallbackMsg),
+        )
+        assertTrue(repository.removePendingProactiveMessage("100", "sched-2"))
+        assertFalse(repository.removePendingProactiveMessage("100", "sched-2"))
+    }
 }
+

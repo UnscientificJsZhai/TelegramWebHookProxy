@@ -499,6 +499,9 @@ class DelegatingAgentService @Inject internal constructor(
     override suspend fun sendMessage(text: String?, mediaData: List<MediaData>): String =
         withReadyService { readyService -> readyService.sendMessage(text, mediaData) }
 
+    override suspend fun executeStatelessTurn(prompt: String): String =
+        withReadyService { readyService -> readyService.executeStatelessTurn(prompt) }
+
     /** 取消恢复计时器和候选，关闭当前、失败及退休组件，且关闭后禁止任何发布。 */
     override fun close(): Job {
         val resources = synchronized(lifecycleLock) {

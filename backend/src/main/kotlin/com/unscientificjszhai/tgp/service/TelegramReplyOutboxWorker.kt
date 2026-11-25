@@ -3,17 +3,18 @@ package com.unscientificjszhai.tgp.service
 import com.unscientificjszhai.tgp.models.InputRichMessage
 import com.unscientificjszhai.tgp.models.ReplyParameters
 import com.unscientificjszhai.tgp.repository.FallbackFailureCommitResult
+import com.unscientificjszhai.tgp.repository.PendingProactiveTelegramMessage
 import com.unscientificjszhai.tgp.repository.PendingTelegramReply
 import com.unscientificjszhai.tgp.repository.RetryCheckpointCommitResult
 import com.unscientificjszhai.tgp.repository.TelegramReplyDeliveryStage
 import com.unscientificjszhai.tgp.repository.UpdatesRepository
-import com.unscientificjszhai.tgp.repository.isRichDelivery
 import com.unscientificjszhai.tgp.repository.isFirstOriginalPart
+import com.unscientificjszhai.tgp.repository.isRichDelivery
 import com.unscientificjszhai.tgp.repository.originalDeliveryText
+import com.unscientificjszhai.tgp.repository.telegramTokenOutboxFingerprint
 import com.unscientificjszhai.tgp.utils.SafeLogging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.Logger
@@ -21,6 +22,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 private const val TELEGRAM_REPLY_FALLBACK_MESSAGE = "抱歉，上一条回复未能发送。"
+private const val TELEGRAM_PROACTIVE_FALLBACK_MESSAGE = "抱歉，上一条主动消息未能发送。"
 
 /** 限制秒数相加时饱和到 Long.MAX_VALUE，避免异常响应导致期限溢出。 */
 internal fun telegramReplyRateLimitDeadline(nowEpochMillis: Long, retryAfterSeconds: Long): Long {
@@ -34,12 +36,13 @@ internal fun telegramReplyRateLimitDeadline(nowEpochMillis: Long, retryAfterSeco
 }
 
 /**
- * 按持久化顺序投递 Telegram 回复；worker 始终运行在所属 [PollingSession.scope]。
+ * 按持久化顺序投递 Telegram 回复与主动消息；worker 始终运行在所属 [PollingSession.scope]。
  *
  * @param runtime 提供当前会话复核和线性化仓储操作的共享运行时。
  * @param telegramService 发送已持久化回复的 Telegram 服务。
- * @param updatesRepository 读取并推进回复 outbox 的仓储。
+ * @param updatesRepository 读取并推进回复与主动消息 outbox 的仓储。
  * @param admissionPolicy 在创建回复时复核原消息授权的策略。
+ * @param settingsChangeCoordinator 提供当前 AI 启用态与目标会话标识快照以复核主动消息授权。
  * @param logger 记录投递与恢复结果的日志器。
  */
 internal class TelegramReplyOutboxWorker(
@@ -47,16 +50,17 @@ internal class TelegramReplyOutboxWorker(
     private val telegramService: TelegramService,
     private val updatesRepository: UpdatesRepository,
     private val admissionPolicy: UpdateAdmissionPolicy,
+    private val settingsChangeCoordinator: SettingsChangeCoordinator,
     private val logger: Logger,
 ) {
     /**
-     * 持续投递当前会话的待发送回复，直至会话被取消或信号通道关闭。
+     * 持续投递当前会话的待发送回复与主动消息，直至会话被取消或信号通道关闭。
      *
      * @param session 拥有 outbox worker 与唤醒信号的轮询会话。
      */
     suspend fun run(session: PollingSession) {
         while (currentCoroutineContext().isActive) {
-            when (val delivery = deliverNextPendingReply(session)) {
+            when (val delivery = deliverNextPendingItem(session)) {
                 OutboxDelivery.DELIVERED -> Unit
                 OutboxDelivery.EMPTY -> {
                     if (session.outboxSignal.receiveCatching().getOrNull() == null) {
@@ -74,22 +78,25 @@ internal class TelegramReplyOutboxWorker(
                     val remaining =
                         (delivery.nextDeliveryAtEpochMillis - System.currentTimeMillis()
                             .coerceAtLeast(0)).coerceAtLeast(1)
-                    delay(remaining.coerceAtMost(60_000).milliseconds)
+                    val signalResult = withTimeoutOrNull(remaining.coerceAtMost(60_000).milliseconds) {
+                        session.outboxSignal.receiveCatching()
+                    }
+                    if (signalResult != null && signalResult.isClosed) {
+                        return
+                    }
                 }
             }
         }
     }
 
     /**
-     * 每次网络请求前先持久化投递次数；只有 Telegram HTTP 和正文均成功后才在线性化门内推进 outbox。
-     *
-     * @param session 当前 outbox 所属的轮询会话。
-     * @return 本轮已推进、outbox 为空或需要重试的结果。
+     * 优先投递未处于限流期的被动回复，其次投递主动消息；对已失去 Token 指纹或目标会话授权的主动消息立即原子清理。
      */
-    private suspend fun deliverNextPendingReply(session: PollingSession): OutboxDelivery {
-        val pendingReply = try {
+    private suspend fun deliverNextPendingItem(session: PollingSession): OutboxDelivery {
+        val snapshot = try {
             runtime.readForCurrent(session) {
-                updatesRepository.getPendingTelegramReplies(session.botId).firstOrNull()
+                updatesRepository.getPendingTelegramReplies(session.botId) to
+                    updatesRepository.getPendingProactiveMessages(session.botId)
             }
         } catch (e: CancellationException) {
             throw e
@@ -102,10 +109,33 @@ internal class TelegramReplyOutboxWorker(
             return OutboxDelivery.RETRY
         } ?: return if (runtime.isCurrent(session)) OutboxDelivery.EMPTY else OutboxDelivery.RETRY
 
-        if (pendingReply.nextDeliveryAtEpochMillis > System.currentTimeMillis()) {
-            return OutboxDelivery.DEFERRED(pendingReply.nextDeliveryAtEpochMillis)
+        val (replies, proactiveMessages) = snapshot
+        proactiveMessages.firstOrNull { !isProactiveMessageAuthorized(session, it) }?.let { unauthorized ->
+            return revokeUnauthorizedProactiveMessage(session, unauthorized.messageId)
         }
 
+        val now = System.currentTimeMillis()
+        replies.firstOrNull { it.nextDeliveryAtEpochMillis <= now }?.let { pendingReply ->
+            return deliverPendingReply(session, pendingReply)
+        }
+        proactiveMessages.firstOrNull { it.nextDeliveryAtEpochMillis <= now }?.let { pendingMessage ->
+            return deliverProactiveMessage(session, pendingMessage)
+        }
+        if (replies.isEmpty() && proactiveMessages.isEmpty()) {
+            return if (runtime.isCurrent(session)) OutboxDelivery.EMPTY else OutboxDelivery.RETRY
+        }
+        val earliestDeadline =
+            (replies.map { it.nextDeliveryAtEpochMillis } + proactiveMessages.map { it.nextDeliveryAtEpochMillis }).min()
+        return OutboxDelivery.DEFERRED(earliestDeadline)
+    }
+
+    /**
+     * 每次网络请求前先持久化投递次数；只有 Telegram HTTP 和正文均成功后才在线性化门内推进被动回复 outbox。
+     */
+    private suspend fun deliverPendingReply(
+        session: PollingSession,
+        pendingReply: PendingTelegramReply,
+    ): OutboxDelivery {
         var replyToSend: PendingTelegramReply? = null
         val deliveryPrepared = try {
             runtime.saveForCurrent(session) {
@@ -298,6 +328,218 @@ internal class TelegramReplyOutboxWorker(
         return if (removed) OutboxDelivery.DELIVERED else OutboxDelivery.RETRY
     }
 
+    private fun isProactiveMessageAuthorized(
+        session: PollingSession,
+        message: PendingProactiveTelegramMessage,
+    ): Boolean {
+        if (telegramTokenOutboxFingerprint(session.token) != message.tokenFingerprint) {
+            return false
+        }
+        val aiSettings = settingsChangeCoordinator.settingsFlow.value.ai ?: return false
+        return aiSettings.agentEnabled && aiSettings.agentChatId == message.chatId
+    }
+
+    private fun revokeUnauthorizedProactiveMessage(
+        session: PollingSession,
+        messageId: String,
+    ): OutboxDelivery {
+        val cleaned = try {
+            runtime.saveForCurrent(session) {
+                updatesRepository.removePendingProactiveMessage(session.botId, messageId)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error(
+                "Failed to revoke unauthorized proactive Telegram message {} for bot {}; retrying later; category={}",
+                messageId,
+                session.botId,
+                SafeLogging.failureCategory(e).wireName,
+            )
+            return OutboxDelivery.RETRY
+        }
+        if (cleaned) {
+            logger.info(
+                "Dropped proactive Telegram outbox message {} for bot {} because token or target chat changed.",
+                messageId,
+                session.botId,
+            )
+        }
+        return if (cleaned) OutboxDelivery.DELIVERED else OutboxDelivery.RETRY
+    }
+
+    private suspend fun deliverProactiveMessage(
+        session: PollingSession,
+        pendingMessage: PendingProactiveTelegramMessage,
+    ): OutboxDelivery {
+        var messageToSend: PendingProactiveTelegramMessage? = null
+        var revokedBeforePrepare = false
+        val deliveryPrepared = try {
+            runtime.saveForCurrent(session) {
+                if (!isProactiveMessageAuthorized(session, pendingMessage)) {
+                    updatesRepository.removePendingProactiveMessage(session.botId, pendingMessage.messageId)
+                    revokedBeforePrepare = true
+                } else {
+                    messageToSend =
+                        updatesRepository.preparePendingProactiveMessageDelivery(session.botId, pendingMessage.messageId)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error(
+                "Failed to persist Telegram proactive outbox attempt for message {}; not sending it; category={}",
+                pendingMessage.messageId,
+                SafeLogging.failureCategory(e).wireName,
+            )
+            return OutboxDelivery.RETRY
+        }
+        if (!deliveryPrepared) {
+            return OutboxDelivery.RETRY
+        }
+        if (revokedBeforePrepare) {
+            return OutboxDelivery.DELIVERED
+        }
+        val message = messageToSend ?: return OutboxDelivery.DELIVERED
+
+        if (!isProactiveMessageAuthorized(session, message)) {
+            return revokeUnauthorizedProactiveMessage(session, message.messageId)
+        }
+
+        val response = try {
+            runtime.ensureCurrent(session)
+            if (!isProactiveMessageAuthorized(session, message)) {
+                return revokeUnauthorizedProactiveMessage(session, message.messageId)
+            }
+            if (message.isRichDelivery()) {
+                telegramService.sendRichMessageForToken(
+                    session.token,
+                    message.chatId,
+                    InputRichMessage(markdown = message.deliveryText()),
+                    null,
+                )
+            } else {
+                telegramService.sendMessageForToken(
+                    session.token,
+                    message.chatId,
+                    message.deliveryText(),
+                    null,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn(
+                "Telegram proactive outbox send failed for message {} of bot {}; retrying later; category={}",
+                message.messageId,
+                session.botId,
+                SafeLogging.failureCategory(e).wireName,
+            )
+            null
+        }
+        if (response?.isTelegramAccepted() != true) {
+            val retryAfterSeconds = response?.rateLimitRetryAfterSeconds()
+            if (retryAfterSeconds != null) {
+                val deadline = telegramReplyRateLimitDeadline(System.currentTimeMillis(), retryAfterSeconds)
+                val deferred = try {
+                    updatesRepository.deferRateLimitedPendingProactiveMessage(session.botId, message, deadline)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logger.error(
+                        "Failed to persist Telegram rate limit for proactive message {}; retaining its attempt; category={}",
+                        message.messageId,
+                        SafeLogging.failureCategory(e).wireName,
+                    )
+                    false
+                }
+                return if (deferred) OutboxDelivery.DEFERRED(deadline) else OutboxDelivery.RETRY
+            }
+            if (message.deliveryStage == TelegramReplyDeliveryStage.FALLBACK) {
+                if (response?.isPermanentTelegramRejection() != true) return OutboxDelivery.RETRY
+                var result = FallbackFailureCommitResult.STALE
+                val failureRecorded = try {
+                    runtime.saveForCurrent(session) {
+                        result = updatesRepository.recordPendingProactiveMessageFallbackFailure(session.botId, message)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logger.error(
+                        "Failed to persist Telegram fallback failure for proactive message {}; retaining it; category={}",
+                        message.messageId,
+                        SafeLogging.failureCategory(e).wireName,
+                    )
+                    false
+                }
+                if (!failureRecorded) return OutboxDelivery.RETRY
+                if (result == FallbackFailureCommitResult.DISCARDED) {
+                    logger.warn(
+                        "Telegram fallback proactive message {} of bot {} was rejected three times; terminating it.",
+                        message.messageId,
+                        session.botId,
+                    )
+                    return OutboxDelivery.DELIVERED
+                }
+                return OutboxDelivery.RETRY
+            }
+            val replacement = when {
+                response?.isPermanentTelegramRejection() == true && message.isRichDelivery() -> message.copy(
+                    deliveryStage = TelegramReplyDeliveryStage.PLAIN_FALLBACK,
+                    deliveryAttempts = 0,
+                    permanentRejectionCount = 0,
+                    plainFallbackStart = 0,
+                )
+
+                response?.isPermanentTelegramRejection() == true -> message.afterPermanentTelegramRejection()
+                else -> message.afterRetryableTelegramFailure()
+            }
+            if (replacement == message) {
+                logger.warn(
+                    "Telegram did not accept proactive outbox chunk for message {} of bot {}; retrying later.",
+                    message.messageId,
+                    session.botId,
+                )
+                return OutboxDelivery.RETRY
+            }
+            var replaced = false
+            val replacementPersisted = try {
+                runtime.saveForCurrent(session) {
+                    replaced = updatesRepository.replacePendingProactiveMessage(session.botId, message, replacement)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.error(
+                    "Failed to persist proactive outbox delivery state for message {}; retrying later; category={}",
+                    message.messageId,
+                    SafeLogging.failureCategory(e).wireName,
+                )
+                false
+            }
+            if (!replacementPersisted || !replaced) {
+                return OutboxDelivery.RETRY
+            }
+            return OutboxDelivery.RETRY
+        }
+
+        val advanced = try {
+            runtime.saveForCurrent(session) {
+                updatesRepository.advancePendingProactiveMessageDelivery(session.botId, message)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error(
+                "Failed to persist delivered proactive Telegram outbox chunk {}; retaining it; category={}",
+                message.messageId,
+                SafeLogging.failureCategory(e).wireName,
+            )
+            false
+        }
+        return if (advanced) OutboxDelivery.DELIVERED else OutboxDelivery.RETRY
+    }
+
     /**
      * 在仍持有匹配授权票据时把回复和源更新偏移量原子写入 outbox。
      *
@@ -401,6 +643,35 @@ internal class TelegramReplyOutboxWorker(
         replyParameters.takeIf {
             isFirstOriginalPart()
         }
+
+    private fun PendingProactiveTelegramMessage.afterPermanentTelegramRejection(): PendingProactiveTelegramMessage {
+        check(deliveryStage != TelegramReplyDeliveryStage.FALLBACK) {
+            "only original proactive messages can record permanent rejections."
+        }
+        val rejectionCount = permanentRejectionCount + 1
+        return if (rejectionCount < 2) {
+            copy(permanentRejectionCount = rejectionCount)
+        } else {
+            copy(
+                deliveryStage = TelegramReplyDeliveryStage.FALLBACK,
+                plainFallbackStart = 0,
+                deliveryAttempts = 0,
+                permanentRejectionCount = 0,
+            )
+        }
+    }
+
+    private fun PendingProactiveTelegramMessage.afterRetryableTelegramFailure(): PendingProactiveTelegramMessage {
+        check(deliveryStage != TelegramReplyDeliveryStage.FALLBACK) {
+            "only original proactive messages can reset permanent rejections."
+        }
+        return if (permanentRejectionCount == 0) this else copy(permanentRejectionCount = 0)
+    }
+
+    private fun PendingProactiveTelegramMessage.deliveryText(): String = when (deliveryStage) {
+        TelegramReplyDeliveryStage.ORIGINAL, TelegramReplyDeliveryStage.PLAIN_FALLBACK -> originalDeliveryText()
+        TelegramReplyDeliveryStage.FALLBACK -> TELEGRAM_PROACTIVE_FALLBACK_MESSAGE
+    }
 
     private sealed interface OutboxDelivery {
         data object DELIVERED : OutboxDelivery

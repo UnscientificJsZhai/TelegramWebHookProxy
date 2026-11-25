@@ -211,4 +211,193 @@ internal class TelegramRichOutboxTest : MessagePollerFacadeTestSupport() {
             coVerify(exactly = 0) { fixture.telegram.sendMessageForToken(any(), any(), any(), any()) }
         }
     }
+
+    @Test
+    fun `proactive message handles rich local fallback rate limit and resumes across restart`() = runBlocking {
+        val file = tempDirectory.resolve("proactive-rich-outbox.json")
+        val source = "b".repeat(5000) + "尾部总结"
+        val plan = listOf(
+            TelegramReplyPart("```text\n${source.take(5000)}\n```", 0, 5000, TelegramRichFormat.MARKDOWN),
+            TelegramReplyPart("**尾部总结**", 5000, source.length, TelegramRichFormat.MARKDOWN),
+        )
+        val fixture = fixture(updatesOverride = UpdatesRepository(file))
+        fixture.saveSettings(
+            AppSettings(
+                telegramToken = "100:token",
+                ai = AISettings(agentEnabled = true, agentChatId = "123"),
+            ),
+        )
+        assertTrue(
+            fixture.updates.enqueueProactiveTelegramMessage(
+                "100",
+                PendingProactiveTelegramMessage(
+                    messageId = "proactive-1",
+                    chatId = "123",
+                    tokenFingerprint = telegramTokenOutboxFingerprint("100:token"),
+                    text = source,
+                    deliveryPlan = plan,
+                ),
+            ),
+        )
+        coEvery { fixture.telegram.getUpdatesForToken("100:token", null, 0) } returns GetUpdatesResponse(ok = true)
+        coEvery { fixture.telegram.getUpdatesForToken("100:token", 1, 30) } returns GetUpdatesResponse(ok = true)
+
+        val richCalls = AtomicInteger(0)
+        coEvery {
+            fixture.telegram.sendRichMessageForToken(
+                "100:token",
+                "123",
+                InputRichMessage(markdown = plan[0].text),
+                null,
+            )
+        } coAnswers {
+            if (richCalls.getAndIncrement() == 0) {
+                TelegramApiResponse(
+                    HttpStatusCode.TooManyRequests,
+                    """{"ok":false,"error_code":429,"parameters":{"retry_after":1}}""",
+                )
+            } else {
+                rejected
+            }
+        }
+        coEvery { fixture.telegram.sendMessageForToken("100:token", "123", "b".repeat(4096), null) } returns accepted
+        val secondPlainEntered = CompletableDeferred<Unit>()
+        val releaseSecondPlain = CompletableDeferred<Unit>()
+        coEvery { fixture.telegram.sendMessageForToken("100:token", "123", "b".repeat(904), null) } coAnswers {
+            secondPlainEntered.complete(Unit)
+            releaseSecondPlain.await()
+            accepted
+        }
+
+        fixture.poller.start()
+        fixture.poller.signalOutboxForBot("100")
+        withTestCleanup(cleanup = {
+            fixture.poller.closeAndJoin()
+        }) {
+            withTimeout(8.seconds) { secondPlainEntered.await() }
+            val saved = UpdatesRepository(file).getPendingProactiveMessages("100").single()
+            assertEquals(TelegramReplyDeliveryStage.PLAIN_FALLBACK, saved.deliveryStage)
+            assertEquals(4096, saved.plainFallbackStart)
+        }
+
+        // 模拟进程重启后使用同一 Token 断点续传剩余片段
+        val restarted = fixture(updatesOverride = UpdatesRepository(file))
+        restarted.saveSettings(
+            AppSettings(
+                telegramToken = "100:token",
+                ai = AISettings(agentEnabled = true, agentChatId = "123"),
+            ),
+        )
+        coEvery { restarted.telegram.getUpdatesForToken("100:token", null, 0) } returns GetUpdatesResponse(ok = true)
+        coEvery { restarted.telegram.getUpdatesForToken("100:token", 1, 30) } returns GetUpdatesResponse(ok = true)
+        coEvery { restarted.telegram.sendMessageForToken("100:token", "123", "b".repeat(904), null) } returns accepted
+        coEvery {
+            restarted.telegram.sendRichMessageForToken(
+                "100:token",
+                "123",
+                InputRichMessage(markdown = "**尾部总结**"),
+                null,
+            )
+        } returns accepted
+
+        restarted.poller.start()
+        withTestCleanup(cleanup = {
+            restarted.poller.closeAndJoin()
+        }) {
+            eventually(8.seconds) { assertTrue(restarted.updates.getPendingProactiveMessages("100").isEmpty()) }
+            coVerifyOrder {
+                restarted.telegram.sendMessageForToken("100:token", "123", "b".repeat(904), null)
+                restarted.telegram.sendRichMessageForToken(
+                    "100:token",
+                    "123",
+                    InputRichMessage(markdown = "**尾部总结**"),
+                    null,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `proactive message remaining chunks are dropped immediately on same bot token rotation or chat change`() = runBlocking {
+        // 1. 同一 botId 密钥轮换（100:old -> 100:new）时立即删除旧主动消息且绝不用新密钥发送
+        val tokenRotateFixture = fixture()
+        val fullText = "c".repeat(4096) + "tail"
+        tokenRotateFixture.saveSettings(
+            AppSettings(
+                telegramToken = "100:old",
+                ai = AISettings(agentEnabled = true, agentChatId = "123"),
+            ),
+        )
+        coEvery { tokenRotateFixture.telegram.getUpdatesForToken(any(), any(), any()) } returns GetUpdatesResponse(ok = true)
+        val firstChunkEntered = CompletableDeferred<Unit>()
+        val releaseFirstChunk = CompletableDeferred<Unit>()
+        coEvery { tokenRotateFixture.telegram.sendMessageForToken("100:old", "123", "c".repeat(4096), null) } coAnswers {
+            firstChunkEntered.complete(Unit)
+            releaseFirstChunk.await()
+            accepted
+        }
+        tokenRotateFixture.poller.start()
+        withTestCleanup(cleanup = {
+            releaseFirstChunk.complete(Unit)
+            tokenRotateFixture.poller.closeAndJoin()
+        }) {
+            assertTrue(
+                tokenRotateFixture.updates.enqueueProactiveTelegramMessage(
+                    "100",
+                    PendingProactiveTelegramMessage(
+                        messageId = "rot-1",
+                        chatId = "123",
+                        tokenFingerprint = telegramTokenOutboxFingerprint("100:old"),
+                        text = fullText,
+                    ),
+                ),
+            )
+            tokenRotateFixture.poller.signalOutboxForBot("100")
+            withTimeout(5.seconds) { firstChunkEntered.await() }
+
+            // 在首段发送中途将 Token 轮换为同一 botId 的新密钥 100:new
+            tokenRotateFixture.saveSettings(
+                AppSettings(
+                    telegramToken = "100:new",
+                    ai = AISettings(agentEnabled = true, agentChatId = "123"),
+                ),
+            )
+            releaseFirstChunk.complete(Unit)
+
+            eventually(5.seconds) {
+                assertTrue(tokenRotateFixture.updates.getPendingProactiveMessages("100").isEmpty())
+            }
+            coVerify(exactly = 0) { tokenRotateFixture.telegram.sendMessageForToken("100:new", any(), any(), any()) }
+        }
+
+        // 2. agentChatId 变更时同样立即丢弃待投递主动消息，不向旧或新会话发送
+        val chatChangeFixture = fixture()
+        chatChangeFixture.saveSettings(
+            AppSettings(
+                telegramToken = "100:stable",
+                ai = AISettings(agentEnabled = true, agentChatId = "999"),
+            ),
+        )
+        coEvery { chatChangeFixture.telegram.getUpdatesForToken(any(), any(), any()) } returns GetUpdatesResponse(ok = true)
+        assertTrue(
+            chatChangeFixture.updates.enqueueProactiveTelegramMessage(
+                "100",
+                PendingProactiveTelegramMessage(
+                    messageId = "chat-mismatch-1",
+                    chatId = "123",
+                    tokenFingerprint = telegramTokenOutboxFingerprint("100:stable"),
+                    text = "stale-chat-proactive",
+                ),
+            ),
+        )
+        chatChangeFixture.poller.start()
+        withTestCleanup(cleanup = {
+            chatChangeFixture.poller.closeAndJoin()
+        }) {
+            eventually(5.seconds) {
+                assertTrue(chatChangeFixture.updates.getPendingProactiveMessages("100").isEmpty())
+            }
+            coVerify(exactly = 0) { chatChangeFixture.telegram.sendMessageForToken(any(), any(), any(), any()) }
+        }
+    }
 }

@@ -790,6 +790,65 @@ class GeminiAgentService @Inject internal constructor(
         return sendMessageWithParts(text, audioParts)
     }
 
+    override suspend fun executeStatelessTurn(prompt: String): String {
+        validateGeminiInput(prompt, emptyList())
+        if (rawTransport != null) {
+            return executeRawStatelessTurn(prompt)
+        }
+        return executeSdkStatelessTurn(prompt)
+    }
+
+    private suspend fun executeRawStatelessTurn(prompt: String): String {
+        val (session, currentTransport) = captureReadyRawStatelessSession()
+        if (prompt.isBlank()) {
+            return ""
+        }
+        return try {
+            val tentativeHistory = mutableListOf(createGeminiUserContent(prompt, emptyList()))
+            normalizeRawGeminiCandidate(
+                tentativeHistory,
+                currentRawGeminiTurnStart(tentativeHistory),
+                config = session.config,
+            )
+            executeRawGeminiTurn(currentTransport, session, tentativeHistory)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ToolCallLimitExceededException) {
+            logger.warn(
+                "Gemini raw stateless turn reached tool call limit; category={}",
+                SafeLogging.failureCategory(e).wireName,
+            )
+            throw AgentTurnFailedException("Gemini 无状态代理回合工具调用超过上限。", e)
+        } catch (e: AgentTurnFailedException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error(
+                "Gemini raw stateless turn failed; category={}",
+                SafeLogging.failureCategory(e).wireName,
+            )
+            throw AgentTurnFailedException("Gemini 代理回合未完成。", e)
+        }
+    }
+
+    private suspend fun captureReadyRawStatelessSession(): Pair<RawGeminiSession, CancellableOkHttpTransport> {
+        while (true) {
+            awaitSendAdmission { rawSession != null }
+            val captured = sessionMutex.withLock {
+                check(!closed) { "Gemini client is closed." }
+                if (pendingToolLimitRecovery != null || rawSession == null) {
+                    null
+                } else {
+                    val transport = rawTransport
+                        ?: throw IllegalStateException("Gemini HTTP transport is not initialized.")
+                    checkNotNull(rawSession) to transport
+                }
+            }
+            if (captured != null) {
+                return captured
+            }
+        }
+    }
+
     /** 发送准入结果；恢复等待必须发生在 [sessionMutex] 之外。 */
     private sealed interface SendAdmission {
         data object Ready : SendAdmission
@@ -923,54 +982,11 @@ class GeminiAgentService @Inject internal constructor(
                                 currentRawGeminiTurnStart(tentativeHistory),
                                 config = session.config,
                             )
-
-                            var toolCallRounds = 0
-                            var toolCallsExecuted = 0
-                            var reply: String? = null
-                            while (reply == null) {
-                                val candidate = requestGeminiContent(currentTransport, session, tentativeHistory)
-                                tentativeHistory += candidate.content
-                                normalizeRawGeminiCandidate(
-                                    tentativeHistory,
-                                    currentRawGeminiTurnStart(tentativeHistory),
-                                    config = session.config,
-                                )
-                                val functionCalls = geminiFunctionCalls(candidate.content)
-                                if (functionCalls.isEmpty()) {
-                                    val completedReply = candidate.content["parts"]?.jsonArray
-                                        ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
-                                        ?.joinToString("")
-                                        .orEmpty()
-                                    currentCoroutineContext().ensureActive()
-                                    check(!closed && rawSession === session) { "Gemini session was replaced before commit" }
-                                    rawSession = session.copy(history = tentativeHistory)
-                                    reply = completedReply
-                                } else {
-                                    ensureToolCallRoundIsAllowed(toolCallRounds++)
-                                    ensureToolCallCountIsAllowed(functionCalls.size, toolCallsExecuted)
-                                    toolCallsExecuted += functionCalls.size
-                                    val responses = buildJsonArray {
-                                        functionCalls.forEach { functionCall ->
-                                            add(
-                                                createGeminiFunctionResponse(
-                                                    functionCall,
-                                                    session.functionRouteSnapshot
-                                                )
-                                            )
-                                        }
-                                    }
-                                    tentativeHistory += buildJsonObject {
-                                        put("role", "user")
-                                        put("parts", responses)
-                                    }
-                                    normalizeRawGeminiCandidate(
-                                        tentativeHistory,
-                                        currentRawGeminiTurnStart(tentativeHistory),
-                                        config = session.config,
-                                    )
-                                }
-                            }
-                            reply
+                            val completedReply = executeRawGeminiTurn(currentTransport, session, tentativeHistory)
+                            currentCoroutineContext().ensureActive()
+                            check(!closed && rawSession === session) { "Gemini session was replaced before commit" }
+                            rawSession = session.copy(history = tentativeHistory)
+                            completedReply
                         }
                     } catch (e: ToolCallLimitExceededException) {
                         recoveryAttempt = publishToolLimitRecoveryLocked()
@@ -996,6 +1012,50 @@ class GeminiAgentService @Inject internal constructor(
             if (result != null) {
                 return result
             }
+        }
+    }
+
+    private suspend fun executeRawGeminiTurn(
+        transport: CancellableOkHttpTransport,
+        session: RawGeminiSession,
+        tentativeHistory: MutableList<JsonObject>,
+    ): String {
+        var toolCallRounds = 0
+        var toolCallsExecuted = 0
+        while (true) {
+            val candidate = requestGeminiContent(transport, session, tentativeHistory)
+            tentativeHistory += candidate.content
+            normalizeRawGeminiCandidate(
+                tentativeHistory,
+                currentRawGeminiTurnStart(tentativeHistory),
+                config = session.config,
+            )
+            val functionCalls = geminiFunctionCalls(candidate.content)
+            if (functionCalls.isEmpty()) {
+                val completedReply = candidate.content["parts"]?.jsonArray
+                    ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
+                    ?.joinToString("")
+                    .orEmpty()
+                currentCoroutineContext().ensureActive()
+                return completedReply
+            }
+            ensureToolCallRoundIsAllowed(toolCallRounds++)
+            ensureToolCallCountIsAllowed(functionCalls.size, toolCallsExecuted)
+            toolCallsExecuted += functionCalls.size
+            val responses = buildJsonArray {
+                functionCalls.forEach { functionCall ->
+                    add(createGeminiFunctionResponse(functionCall, session.functionRouteSnapshot))
+                }
+            }
+            tentativeHistory += buildJsonObject {
+                put("role", "user")
+                put("parts", responses)
+            }
+            normalizeRawGeminiCandidate(
+                tentativeHistory,
+                currentRawGeminiTurnStart(tentativeHistory),
+                config = session.config,
+            )
         }
     }
 
@@ -1575,6 +1635,81 @@ class GeminiAgentService @Inject internal constructor(
         }
     }
 
+    private data class SdkStatelessTurnSnapshot(
+        val client: Client,
+        val modelName: String,
+        val config: GenerateContentConfig,
+        val routeSnapshot: LocalFunctionRouteSnapshot,
+    )
+
+    private suspend fun executeSdkStatelessTurn(prompt: String): String {
+        val snapshot = captureReadySdkStatelessSession()
+        if (prompt.isBlank()) {
+            return ""
+        }
+        return try {
+            val userContent = Content.builder()
+                .role("user")
+                .parts(listOf(Part.fromText(prompt)))
+                .build()
+            val candidate = completeSdkCandidateTurn(
+                currentClient = snapshot.client,
+                config = snapshot.config,
+                persistedHistory = emptyList(),
+                userContent = userContent,
+                functionRouteSnapshot = snapshot.routeSnapshot,
+                modelName = snapshot.modelName,
+            )
+            currentCoroutineContext().ensureActive()
+            candidate.reply
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ToolCallLimitExceededException) {
+            logger.warn(
+                "Gemini SDK stateless turn reached tool call limit; category={}",
+                SafeLogging.failureCategory(e).wireName,
+            )
+            throw AgentTurnFailedException("Gemini 无状态代理回合工具调用超过上限。", e)
+        } catch (e: AgentTurnFailedException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error(
+                "Gemini SDK stateless turn failed; category={}",
+                SafeLogging.failureCategory(e).wireName,
+            )
+            throw AgentTurnFailedException("Gemini 代理回合未完成。", e)
+        }
+    }
+
+    private suspend fun captureReadySdkStatelessSession(): SdkStatelessTurnSnapshot {
+        while (true) {
+            awaitSendAdmission { chat != null }
+            val captured = sessionMutex.withLock {
+                check(!closed) { "Gemini client is closed." }
+                if (pendingToolLimitRecovery != null || chat == null) {
+                    null
+                } else {
+                    val activeRouteSnapshot = checkNotNull(chatFunctionRouteSnapshot)
+                    val config = sdkSessionConfig ?: run {
+                        val aiSettings = settingsChangeCoordinator.settingsFlow.value.ai
+                            ?: throw AgentTurnFailedException("Gemini SDK 会话缺少可重建的配置。")
+                        createSdkSessionConfig(aiSettings, activeRouteSnapshot).also { sdkSessionConfig = it }
+                    }
+                    val currentClient = checkNotNull(client) { "Gemini client is not initialized." }
+                    SdkStatelessTurnSnapshot(
+                        client = currentClient,
+                        modelName = currentModel,
+                        config = config,
+                        routeSnapshot = activeRouteSnapshot,
+                    )
+                }
+            }
+            if (captured != null) {
+                return captured
+            }
+        }
+    }
+
     /**
      * 候选 SDK Chat 的最终回复与已按预算规范化的完整本地历史。
      *
@@ -1611,6 +1746,7 @@ class GeminiAgentService @Inject internal constructor(
         persistedHistory: List<Content>,
         userContent: Content,
         functionRouteSnapshot: LocalFunctionRouteSnapshot,
+        modelName: String = currentModel,
     ): SdkCandidateTurnResult {
         var historical = persistedHistory.toMutableList()
         var currentTurn = mutableListOf(userContent)
@@ -1624,7 +1760,7 @@ class GeminiAgentService @Inject internal constructor(
             historical = requestHistory.subList(0, currentTurnStart).toMutableList()
             currentTurn = requestHistory.subList(currentTurnStart, requestHistory.size).toMutableList()
 
-            val candidateChat = currentClient.chats.create(currentModel, config)
+            val candidateChat = currentClient.chats.create(modelName, config)
             val response = withContext(Dispatchers.IO) {
                 candidateChat.sendMessage(requestHistory)
             }

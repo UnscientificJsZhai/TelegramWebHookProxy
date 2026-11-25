@@ -38,6 +38,12 @@ internal const val MAX_DISCOVERED_CHATS_PER_BOT = 64
 /** 所有 Telegram bot 合计最多保留的已发现聊天数。 */
 internal const val MAX_DISCOVERED_CHATS = 256
 
+/** 单个 Telegram bot 最多保留的待投递主动消息数。 */
+internal const val MAX_PENDING_PROACTIVE_MESSAGES_PER_BOT = 128
+
+/** 单条主动消息唯一标识允许的最大字符长度。 */
+internal const val MAX_PROACTIVE_MESSAGE_ID_LENGTH = 128
+
 /** 可安全持久化且仍可加一作为 Telegram 轮询 offset 的最大更新标识。 */
 internal const val MAX_PERSISTED_TELEGRAM_UPDATE_ID = Long.MAX_VALUE - 1
 
@@ -51,6 +57,7 @@ internal const val MAX_PERSISTED_TELEGRAM_UPDATE_ID = Long.MAX_VALUE - 1
  * @property lastUpdateId 最后已处理的更新标识；取值范围为 `0..Long.MAX_VALUE - 1`，`0` 表示尚未初始化。
  * @property pendingTelegramReplies 已持久化但尚未被 Telegram 确认接受的回复，按 [PendingTelegramReply.updateId]
  * 升序且在同一更新标识下唯一；旧文件缺少该字段时默认为空列表。
+ * @property pendingProactiveMessages 已持久化但尚未被 Telegram 确认接受的主动消息（如定时任务输出）；旧文件缺少该字段时默认为空列表。
  * @property agentTurnJournal 按更新标识隔离的 Agent 回合账本；旧文件缺少该字段时默认为空列表。
  * @property retryCheckpoint 尚未完成的轮询重试检查点；为 `null` 时下一次轮询从 [lastUpdateId] 后开始，旧文件缺少
  * 该字段时默认为 `null`。
@@ -60,6 +67,7 @@ data class UpdatesData(
     val chats: List<ChatInfo> = emptyList(),
     val lastUpdateId: Long = 0,
     val pendingTelegramReplies: List<PendingTelegramReply> = emptyList(),
+    val pendingProactiveMessages: List<PendingProactiveTelegramMessage> = emptyList(),
     val agentTurnJournal: List<AgentTurnJournalEntry> = emptyList(),
     val retryCheckpoint: RetryCheckpoint? = null,
     val receivedUpdates: List<Update> = emptyList(),
@@ -201,6 +209,29 @@ data class PendingTelegramReply(
     /** 固定计划中当前待投递片段的索引。 */
     val nextPartIndex: Int = 0,
     /** 当前富片段降级后，下一普通分片在该片原文中的 UTF-16 起点。 */
+    val plainFallbackStart: Int = 0,
+    val nextDeliveryAtEpochMillis: Long = 0,
+    val fallbackFailureCount: Int = 0,
+)
+
+/**
+ * 已持久化等待投递的主动 Telegram 消息（如定时任务输出）。
+ *
+ * 与 [PendingTelegramReply] 不同，主动消息不关联入站 `updateId`，因此即使机器人的 `lastUpdateId == 0`
+ * 也能安全入队与续传；同时保存不可逆的 [tokenFingerprint]，保证同一 `botId` 轮换密钥后立即阻断旧密钥代次的剩余片段。
+ */
+@Serializable
+data class PendingProactiveTelegramMessage(
+    val messageId: String,
+    val chatId: String,
+    val tokenFingerprint: String,
+    val text: String,
+    val nextChunkStart: Int = 0,
+    val deliveryStage: TelegramReplyDeliveryStage = TelegramReplyDeliveryStage.ORIGINAL,
+    val deliveryAttempts: Int = 0,
+    val permanentRejectionCount: Int = 0,
+    val deliveryPlan: List<TelegramReplyPart>? = null,
+    val nextPartIndex: Int = 0,
     val plainFallbackStart: Int = 0,
     val nextDeliveryAtEpochMillis: Long = 0,
     val fallbackFailureCount: Int = 0,
@@ -1278,6 +1309,260 @@ class UpdatesRepository private constructor(
         }
     }
 
+    /** 读取指定机器人的待投递主动消息快照（按入队 FIFO 顺序返回）。 */
+    fun getPendingProactiveMessages(botId: String): List<PendingProactiveTelegramMessage> =
+        getData(botId).pendingProactiveMessages.toList()
+
+    /**
+     * 原子持久化入队一条主动消息。
+     *
+     * 相同 [PendingProactiveTelegramMessage.messageId] 已存在时幂等返回 `false`。
+     */
+    @Synchronized
+    internal fun enqueueProactiveTelegramMessage(
+        botId: String,
+        message: PendingProactiveTelegramMessage,
+    ): Boolean {
+        validatePendingProactiveMessage(message)
+        if (!botId.isValidBotId()) {
+            return false
+        }
+        migrateLegacyDataIfNeeded(botId)
+        val current = state.bots[botId] ?: UpdatesData()
+        if (current.pendingProactiveMessages.any { it.messageId == message.messageId }) {
+            return false
+        }
+        check(current.pendingProactiveMessages.size < MAX_PENDING_PROACTIVE_MESSAGES_PER_BOT) {
+            "Pending proactive messages for bot $botId reached limit $MAX_PENDING_PROACTIVE_MESSAGES_PER_BOT."
+        }
+        val updated = current.copy(pendingProactiveMessages = current.pendingProactiveMessages + message)
+        saveState(state.copy(bots = state.bots + (botId to updated)))
+        return true
+    }
+
+    /** 为一项待投递主动消息持久化登记下一次网络投递；处于限流期内或不存在时返回 `null`。 */
+    @Synchronized
+    internal fun preparePendingProactiveMessageDelivery(
+        botId: String,
+        messageId: String,
+    ): PendingProactiveTelegramMessage? {
+        require(messageId.isNotBlank() && messageId.length <= MAX_PROACTIVE_MESSAGE_ID_LENGTH) {
+            "proactive messageId must be non-blank and within length limit."
+        }
+        if (!botId.isValidBotId()) {
+            return null
+        }
+        migrateLegacyDataIfNeeded(botId)
+        val current = state.bots[botId] ?: return null
+        val index = current.pendingProactiveMessages.indexOfFirst { it.messageId == messageId }
+        if (index < 0) {
+            return null
+        }
+        val message = current.pendingProactiveMessages[index]
+        validatePendingProactiveMessage(message, messageId)
+        if (message.nextDeliveryAtEpochMillis > System.currentTimeMillis()) {
+            return null
+        }
+        require(message.deliveryAttempts < Int.MAX_VALUE) { "proactive deliveryAttempts must be below Int.MAX_VALUE." }
+        val prepared = message.copy(
+            deliveryAttempts = message.deliveryAttempts + 1,
+            nextDeliveryAtEpochMillis = 0,
+        )
+        val messages = current.pendingProactiveMessages.toMutableList().also { it[index] = prepared }
+        saveState(state.copy(bots = state.bots + (botId to current.copy(pendingProactiveMessages = messages))))
+        return prepared
+    }
+
+    /** 限流响应撤销主动消息本次预登记，并持久化 Telegram 指定的最早重试时间。 */
+    @Synchronized
+    internal fun deferRateLimitedPendingProactiveMessage(
+        botId: String,
+        expected: PendingProactiveTelegramMessage,
+        nextDeliveryAtEpochMillis: Long,
+    ): Boolean {
+        validatePendingProactiveMessage(expected)
+        require(expected.deliveryAttempts > 0) { "rate-limited proactive message must have a prepared attempt." }
+        require(nextDeliveryAtEpochMillis >= 0) { "next delivery time must not be negative." }
+        return replacePendingProactiveMessage(
+            botId,
+            expected,
+            expected.copy(
+                deliveryAttempts = expected.deliveryAttempts - 1,
+                nextDeliveryAtEpochMillis = nextDeliveryAtEpochMillis,
+            ),
+        )
+    }
+
+    /** 以匹配的现有快照原子替换一项待投递主动消息。 */
+    @Synchronized
+    internal fun replacePendingProactiveMessage(
+        botId: String,
+        expected: PendingProactiveTelegramMessage,
+        replacement: PendingProactiveTelegramMessage,
+    ): Boolean {
+        validatePendingProactiveMessage(expected)
+        validatePendingProactiveMessage(replacement, expected.messageId)
+        require(replacement.chatId == expected.chatId) { "replacement chatId must match expected proactive message." }
+        require(replacement.tokenFingerprint == expected.tokenFingerprint) {
+            "replacement tokenFingerprint must match expected proactive message."
+        }
+        require(replacement.text == expected.text) { "replacement must preserve the source proactive text." }
+        require(replacement.deliveryPlan == expected.deliveryPlan) { "replacement must preserve the delivery plan." }
+        if (!botId.isValidBotId()) {
+            return false
+        }
+        migrateLegacyDataIfNeeded(botId)
+        val current = state.bots[botId] ?: return false
+        val index = current.pendingProactiveMessages.indexOfFirst { it == expected }
+        if (index < 0) {
+            return false
+        }
+        val messages = current.pendingProactiveMessages.toMutableList().also { it[index] = replacement }
+        saveState(state.copy(bots = state.bots + (botId to current.copy(pendingProactiveMessages = messages))))
+        return true
+    }
+
+    /** 条件确认当前已发送主动消息片段，并原子推进到下一片段或删除末片段记录。 */
+    @Synchronized
+    internal fun advancePendingProactiveMessageDelivery(
+        botId: String,
+        expected: PendingProactiveTelegramMessage,
+    ): Boolean {
+        validatePendingProactiveMessage(expected)
+        if (!botId.isValidBotId()) {
+            return false
+        }
+        migrateLegacyDataIfNeeded(botId)
+        val current = state.bots[botId] ?: return false
+        val index = current.pendingProactiveMessages.indexOfFirst { it == expected }
+        if (index < 0) {
+            return false
+        }
+        val updated = if (expected.deliveryStage == TelegramReplyDeliveryStage.FALLBACK) {
+            removePendingProactiveIfCurrent(current, expected) ?: return false
+        } else {
+            advancePendingProactive(current, index, expected)
+        }
+        saveState(state.copy(bots = state.bots + (botId to updated)))
+        return true
+    }
+
+    /** 在同一仓储锁内记录一次主动消息回退提示的明确非 429 失败；第三次失败原子删除整条消息。 */
+    @Synchronized
+    internal fun recordPendingProactiveMessageFallbackFailure(
+        botId: String,
+        expected: PendingProactiveTelegramMessage,
+    ): FallbackFailureCommitResult {
+        validatePendingProactiveMessage(expected)
+        if (
+            expected.deliveryStage != TelegramReplyDeliveryStage.FALLBACK ||
+            expected.fallbackFailureCount >= MAX_FALLBACK_TELEGRAM_REPLY_FAILURES ||
+            !botId.isValidBotId()
+        ) {
+            return FallbackFailureCommitResult.STALE
+        }
+        migrateLegacyDataIfNeeded(botId)
+        val current = state.bots[botId] ?: return FallbackFailureCommitResult.STALE
+        val index = current.pendingProactiveMessages.indexOfFirst { it == expected }
+        if (index < 0) return FallbackFailureCommitResult.STALE
+        val failures = expected.fallbackFailureCount + 1
+        val result = if (failures == MAX_FALLBACK_TELEGRAM_REPLY_FAILURES) {
+            FallbackFailureCommitResult.DISCARDED
+        } else {
+            FallbackFailureCommitResult.RETAINED
+        }
+        val updated = if (result == FallbackFailureCommitResult.DISCARDED) {
+            removePendingProactiveIfCurrent(current, expected) ?: return FallbackFailureCommitResult.STALE
+        } else {
+            val messages = current.pendingProactiveMessages.toMutableList().also {
+                it[index] = expected.copy(fallbackFailureCount = failures)
+            }
+            current.copy(pendingProactiveMessages = messages)
+        }
+        saveState(state.copy(bots = state.bots + (botId to updated)))
+        return result
+    }
+
+    /** 按唯一标识原子删除指定机器人的待投递主动消息（如检测到 Token 轮换或目标会话变更时撤销）。 */
+    @Synchronized
+    internal fun removePendingProactiveMessage(botId: String, messageId: String): Boolean {
+        require(messageId.isNotBlank() && messageId.length <= MAX_PROACTIVE_MESSAGE_ID_LENGTH) {
+            "proactive messageId must be non-blank and within length limit."
+        }
+        if (!botId.isValidBotId()) {
+            return false
+        }
+        migrateLegacyDataIfNeeded(botId)
+        val current = state.bots[botId] ?: return false
+        val remaining = current.pendingProactiveMessages.filterNot { it.messageId == messageId }
+        if (remaining.size == current.pendingProactiveMessages.size) {
+            return false
+        }
+        saveState(state.copy(bots = state.bots + (botId to current.copy(pendingProactiveMessages = remaining))))
+        return true
+    }
+
+    private fun removePendingProactiveIfCurrent(
+        current: UpdatesData,
+        expected: PendingProactiveTelegramMessage,
+    ): UpdatesData? {
+        if (current.pendingProactiveMessages.none { it == expected }) {
+            return null
+        }
+        return current.copy(
+            pendingProactiveMessages = current.pendingProactiveMessages.filterNot { it.messageId == expected.messageId },
+        )
+    }
+
+    private fun advancePendingProactive(
+        current: UpdatesData,
+        index: Int,
+        message: PendingProactiveTelegramMessage,
+    ): UpdatesData {
+        if (message.deliveryPlan != null) {
+            val nextPlainStart = if (message.deliveryStage == TelegramReplyDeliveryStage.PLAIN_FALLBACK) {
+                TelegramTextChunks.nextStartAfter(message.currentPartSource(), message.plainFallbackStart)
+            } else null
+            val advanced = if (nextPlainStart != null && nextPlainStart < message.currentPartSource().length) {
+                message.copy(
+                    plainFallbackStart = nextPlainStart,
+                    deliveryAttempts = 0,
+                    permanentRejectionCount = 0,
+                )
+            } else {
+                val nextPart = message.nextPartIndex + 1
+                if (nextPart == message.deliveryPlan.size) {
+                    return current.copy(
+                        pendingProactiveMessages = current.pendingProactiveMessages.filterNot { it.messageId == message.messageId },
+                    )
+                }
+                message.copy(
+                    nextPartIndex = nextPart,
+                    plainFallbackStart = 0,
+                    deliveryStage = TelegramReplyDeliveryStage.ORIGINAL,
+                    deliveryAttempts = 0,
+                    permanentRejectionCount = 0,
+                )
+            }
+            val messages = current.pendingProactiveMessages.toMutableList().also { it[index] = advanced }
+            return current.copy(pendingProactiveMessages = messages)
+        }
+        val nextChunkStart = TelegramTextChunks.nextStartAfter(message.text, message.nextChunkStart)
+        if (nextChunkStart == message.text.length) {
+            return current.copy(
+                pendingProactiveMessages = current.pendingProactiveMessages.filterNot { it.messageId == message.messageId },
+            )
+        }
+        val nextMessage = message.copy(
+            nextChunkStart = nextChunkStart,
+            deliveryStage = TelegramReplyDeliveryStage.ORIGINAL,
+            deliveryAttempts = 0,
+            permanentRejectionCount = 0,
+        )
+        val messages = current.pendingProactiveMessages.toMutableList().also { it[index] = nextMessage }
+        return current.copy(pendingProactiveMessages = messages)
+    }
+
     /**
      * 删除指定机器人保存的一个聊天。
      *
@@ -1650,6 +1935,7 @@ class UpdatesRepository private constructor(
             "chats",
             "lastUpdateId",
             "pendingTelegramReplies",
+            "pendingProactiveMessages",
             "agentTurnJournal",
             "retryCheckpoint",
             "receivedUpdates",
@@ -1689,6 +1975,7 @@ class UpdatesRepository private constructor(
                 validator = ::validatePersistedUpdatesState,
                 structureBudget = UPDATES_JSON_STRUCTURE_BUDGET,
                 protectedOptionalPaths = setOf(
+                    "$.bots[*].value.pendingProactiveMessages",
                     "$.bots[*].value.receivedUpdates",
                     "$.bots[*].value.receivedThroughId",
                     "$.bots[*].value.consumedAccessUnlockIds",
@@ -1748,6 +2035,7 @@ private fun validatePersistedUpdatesData(updates: UpdatesData) {
     require(updates.consumedAccessUnlockIds.distinct().size == updates.consumedAccessUnlockIds.size)
     updates.consumedAccessUnlockIds.forEach { requirePersistableTelegramUpdateId(it, "consumed updateId") }
     validatePendingTelegramReplies(updates.pendingTelegramReplies, updates.lastUpdateId)
+    validatePendingProactiveMessages(updates.pendingProactiveMessages)
     validateAgentTurnJournal(updates.agentTurnJournal)
     validateRetryCheckpoint(updates.retryCheckpoint, updates.lastUpdateId)
 }
@@ -1766,6 +2054,71 @@ private fun validatePendingTelegramReplies(replies: List<PendingTelegramReply>, 
         validatePendingTelegramReply(reply)
         require(reply.updateId <= lastUpdateId) {
             "pending Telegram reply updateId must not exceed lastUpdateId."
+        }
+    }
+}
+
+private fun validatePendingProactiveMessages(messages: List<PendingProactiveTelegramMessage>) {
+    require(messages.size <= MAX_PENDING_PROACTIVE_MESSAGES_PER_BOT) {
+        "pending proactive Telegram messages must not exceed $MAX_PENDING_PROACTIVE_MESSAGES_PER_BOT."
+    }
+    require(messages.map { it.messageId }.distinct().size == messages.size) {
+        "pending proactive Telegram message IDs must be unique."
+    }
+    messages.forEach(::validatePendingProactiveMessage)
+}
+
+private fun validatePendingProactiveMessage(
+    message: PendingProactiveTelegramMessage,
+    expectedMessageId: String? = null,
+) {
+    expectedMessageId?.let {
+        require(message.messageId == it) { "proactive messageId must match expected messageId." }
+    }
+    require(message.messageId.isNotBlank() && message.messageId.length <= MAX_PROACTIVE_MESSAGE_ID_LENGTH) {
+        "proactive messageId must be non-blank and within length limit."
+    }
+    require(message.chatId.isNotBlank()) { "proactive chatId must not be blank." }
+    require(isValidTelegramTokenFingerprint(message.tokenFingerprint)) {
+        "proactive tokenFingerprint must be a lowercase SHA-256 hex digest."
+    }
+    require(message.text.isNotBlank()) { "proactive text must not be blank." }
+    validateTelegramDeliveryPlan(message.text, message.deliveryPlan)
+    if (message.deliveryPlan == null) {
+        require(TelegramTextChunks.isChunkStart(message.text, message.nextChunkStart)) {
+            "proactive nextChunkStart must identify a pending Telegram text chunk."
+        }
+        require(message.nextPartIndex == 0 && message.plainFallbackStart == 0)
+        require(message.deliveryStage != TelegramReplyDeliveryStage.PLAIN_FALLBACK)
+    } else {
+        require(message.nextChunkStart == 0 && message.nextPartIndex in message.deliveryPlan.indices)
+        if (message.deliveryStage == TelegramReplyDeliveryStage.PLAIN_FALLBACK) {
+            require(message.currentPart()?.format != null)
+            require(TelegramTextChunks.isChunkStart(message.currentPartSource(), message.plainFallbackStart))
+        } else {
+            require(message.plainFallbackStart == 0)
+        }
+    }
+    require(message.deliveryAttempts >= 0) { "proactive deliveryAttempts must not be negative." }
+    require(message.fallbackFailureCount in 0..MAX_FALLBACK_TELEGRAM_REPLY_FAILURES) {
+        "proactive fallbackFailureCount must be between zero and the failure limit."
+    }
+    require(message.nextDeliveryAtEpochMillis >= 0) { "proactive nextDeliveryAtEpochMillis must not be negative." }
+    require(message.permanentRejectionCount >= 0) { "proactive permanentRejectionCount must not be negative." }
+    when (message.deliveryStage) {
+        TelegramReplyDeliveryStage.ORIGINAL, TelegramReplyDeliveryStage.PLAIN_FALLBACK -> {
+            require(message.fallbackFailureCount == 0) {
+                "non-fallback proactive fallbackFailureCount must be zero."
+            }
+            require(message.permanentRejectionCount <= 1) {
+                "original proactive permanentRejectionCount must not exceed one."
+            }
+        }
+
+        TelegramReplyDeliveryStage.FALLBACK -> {
+            require(message.permanentRejectionCount == 0) {
+                "fallback proactive permanentRejectionCount must be zero."
+            }
         }
     }
 }

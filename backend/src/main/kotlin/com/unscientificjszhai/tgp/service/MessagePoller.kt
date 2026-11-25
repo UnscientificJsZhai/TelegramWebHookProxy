@@ -149,6 +149,7 @@ class MessagePoller private constructor(
         telegramService,
         updatesRepository,
         admissionPolicy,
+        settingsChangeCoordinator,
         logger,
     )
     private val commandHandler = BotCommandHandler(
@@ -204,6 +205,9 @@ class MessagePoller private constructor(
 
     /** 启动唯一的 token 设置监听器；重复调用不会创建额外监听器。 */
     fun start() = supervisor.start()
+
+    /** 唤醒指定 Bot 当前会话的持久化 Outbox。 */
+    internal fun signalOutboxForBot(botId: String) = outboxWorker.signal(botId)
 
     /** 同步关闭新会话和队列准入并取消当前任务，但不等待不可取消收尾。 */
     internal fun requestStop() = supervisor.requestStop()

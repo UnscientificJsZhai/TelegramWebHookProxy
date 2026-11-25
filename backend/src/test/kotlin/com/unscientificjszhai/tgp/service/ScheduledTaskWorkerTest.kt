@@ -2,8 +2,11 @@ package com.unscientificjszhai.tgp.service
 
 import com.unscientificjszhai.tgp.models.AISettings
 import com.unscientificjszhai.tgp.models.AppSettings
+import com.unscientificjszhai.tgp.models.GetUpdatesResponse
 import com.unscientificjszhai.tgp.models.InputRichMessage
 import com.unscientificjszhai.tgp.models.LoopMode
+import com.unscientificjszhai.tgp.repository.UpdatesRepository
+import com.unscientificjszhai.tgp.repository.telegramTokenOutboxFingerprint
 import com.unscientificjszhai.tgp.service.ai.ScheduledTaskService
 import com.unscientificjszhai.tgp.service.ai.ScheduledTaskWorker
 import com.unscientificjszhai.tgp.service.ai.agent.AgentService
@@ -20,8 +23,10 @@ import java.nio.file.Path
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
@@ -30,32 +35,41 @@ import kotlin.test.*
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-/** 定时任务 worker 的耐久预消费、授权和副作用边界测试。 */
+/** 定时任务 worker 的耐久预消费、无状态回合执行与持久化 Outbox 边界测试。 */
 class ScheduledTaskWorkerTest {
     private val fixedInstant = Instant.parse("2026-01-01T00:00:00Z")
     private val clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"))
     private val tempDirectory = createTempDirectory("scheduled-task-worker-test").toFile()
     private val scheduleFile = File(tempDirectory, "schedule.json")
+    private val updatesFile = File(tempDirectory, "updates.json")
     private lateinit var parentJob: Job
     private lateinit var parentScope: CoroutineScope
+    private lateinit var modelSwitchBarrier: ModelSwitchBarrier
     private lateinit var settingsChangeCoordinator: SettingsChangeCoordinator
+    private lateinit var updatesRepository: UpdatesRepository
     private lateinit var scheduledTaskService: ScheduledTaskService
     private lateinit var telegramService: TelegramService
     private lateinit var agentService: AgentService
+    private lateinit var signaledBots: CopyOnWriteArrayList<String>
+    private lateinit var outboxSignaler: (String) -> Unit
     private lateinit var worker: ScheduledTaskWorker
 
     @BeforeTest
     fun setup() {
         parentJob = SupervisorJob()
         parentScope = CoroutineScope(parentJob)
+        modelSwitchBarrier = ModelSwitchBarrier()
         settingsChangeCoordinator = SettingsChangeCoordinator.forTesting(
             File(tempDirectory, "settings.json"),
-            ModelSwitchBarrier(),
+            modelSwitchBarrier,
         )
         settingsChangeCoordinator.replaceSettingsForTest(enabledSettings())
+        updatesRepository = UpdatesRepository(updatesFile)
         scheduledTaskService = ScheduledTaskService(scheduleFile, zoneId = clock.zone)
         telegramService = mockk()
         agentService = mockk()
+        signaledBots = CopyOnWriteArrayList()
+        outboxSignaler = { signaledBots += it }
         allowReadyServiceScope(agentService)
         worker = newWorker(scheduledTaskService)
     }
@@ -70,38 +84,34 @@ class ScheduledTaskWorkerTest {
     }
 
     @Test
-    fun `durable precommit happens before agent and a due task executes at most once`() = runBlocking {
+    fun `durable precommit happens before stateless agent turn and enqueues proactive outbox once`() = runBlocking {
         scheduledTaskService.createTask(
             "run once",
             fixedInstant.minusSeconds(1).toEpochMilli(),
             LoopMode.ONCE,
             CHAT_ID,
         )
-        coEvery { agentService.sendMessage(any<String>()) } coAnswers {
+        coEvery { agentService.executeStatelessTurn(any()) } coAnswers {
             assertTrue(scheduledTaskService.listTasks().isEmpty(), "Agent must run only after durable precommit")
-            "finished"
+            "**finished**"
         }
-        coEvery {
-            telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, any(), null)
-        } returns successfulTelegramResponse()
 
         worker.scanAndExecute()
         worker.scanAndExecute()
 
         assertTrue(scheduledTaskService.listTasks().isEmpty())
-        coVerify(exactly = 1) { agentService.sendMessage(any<String>()) }
-        coVerify(exactly = 1) {
-            telegramService.sendRichMessageForToken(
-                BOT_TOKEN,
-                CHAT_ID,
-                match { it.markdown?.contains("finished") == true },
-                null
-            )
-        }
+        coVerify(exactly = 1) { agentService.executeStatelessTurn(match { it.contains("run once") }) }
+        coVerify(exactly = 0) { agentService.sendMessage(any<String>()) }
+        assertEquals(listOf("100"), signaledBots.toList())
+        val queued = updatesRepository.getPendingProactiveMessages("100").single()
+        assertEquals(CHAT_ID, queued.chatId)
+        assertEquals(telegramTokenOutboxFingerprint(BOT_TOKEN), queued.tokenFingerprint)
+        assertEquals("⏰ 定时任务执行结果：\n\n**finished**", queued.text)
+        assertTrue(queued.deliveryPlan != null)
     }
 
     @Test
-    fun `revoked chat task is durably removed without agent or telegram side effects`() = runBlocking {
+    fun `revoked chat task is durably removed without agent or outbox side effects`() = runBlocking {
         scheduledTaskService.createTask(
             "old chat",
             fixedInstant.minusSeconds(1).toEpochMilli(),
@@ -112,8 +122,10 @@ class ScheduledTaskWorkerTest {
         worker.scanAndExecute()
 
         assertTrue(scheduledTaskService.listTasks().isEmpty())
+        coVerify(exactly = 0) { agentService.executeStatelessTurn(any()) }
         coVerify(exactly = 0) { agentService.sendMessage(any<String>()) }
-        coVerify(exactly = 0) { telegramService.sendMessageForToken(any(), any(), any(), any()) }
+        assertTrue(updatesRepository.getPendingProactiveMessages("100").isEmpty())
+        assertTrue(signaledBots.isEmpty())
     }
 
     @Test
@@ -128,23 +140,21 @@ class ScheduledTaskWorkerTest {
         )
         closeWorkerAndWait()
         worker = newWorker(scheduledTaskService)
-        coEvery { agentService.sendMessage(any<String>()) } returns "finished"
-        coEvery {
-            telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, any(), null)
-        } returns successfulTelegramResponse()
+        coEvery { agentService.executeStatelessTurn(any()) } returns "finished"
 
         fileOperations.failDirectorySync = true
         worker.scanAndExecute()
 
         assertEquals(1, scheduledTaskService.listTasks().size)
-        coVerify(exactly = 0) { agentService.sendMessage(any<String>()) }
-        coVerify(exactly = 0) { telegramService.sendMessageForToken(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { agentService.executeStatelessTurn(any()) }
+        assertTrue(updatesRepository.getPendingProactiveMessages("100").isEmpty())
 
         fileOperations.failDirectorySync = false
         worker.scanAndExecute()
 
         assertTrue(scheduledTaskService.listTasks().isEmpty())
-        coVerify(exactly = 1) { agentService.sendMessage(any<String>()) }
+        coVerify(exactly = 1) { agentService.executeStatelessTurn(any()) }
+        assertEquals(1, updatesRepository.getPendingProactiveMessages("100").size)
     }
 
     @Test
@@ -160,11 +170,13 @@ class ScheduledTaskWorkerTest {
         worker.scanAndExecute()
 
         assertEquals(1, scheduledTaskService.listTasks().size)
-        coVerify(exactly = 0) { agentService.sendMessage(any<String>()) }
+        coVerify(exactly = 0) { agentService.executeStatelessTurn(any()) }
     }
 
     @Test
-    fun `scheduled rich rejection falls back for only current part without replaying task`() = runBlocking {
+    fun `scheduled rich rejection falls back for only current part via outbox without replaying task`() = runBlocking {
+        val poller = newPoller()
+        outboxSignaler = poller::signalOutboxForBot
         scheduledTaskService.createTask("rich", fixedInstant.minusSeconds(1).toEpochMilli(), LoopMode.ONCE, CHAT_ID)
         val reply = "第一段\n\n" + "x".repeat(40000) + "\n\n**后记**"
         val source = "⏰ 定时任务执行结果：\n\n$reply"
@@ -172,94 +184,147 @@ class ScheduledTaskWorkerTest {
         assertTrue(parts.size > 1)
         val rejectedPart = parts[1]
 
-        coEvery { agentService.sendMessage(any<String>()) } returns reply
+        coEvery { telegramService.getUpdatesForToken(any(), any(), any()) } returns GetUpdatesResponse(ok = true)
+        coEvery { agentService.executeStatelessTurn(any()) } returns reply
         coEvery { telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, any(), null) } coAnswers {
             val markdown = thirdArg<InputRichMessage>().markdown
             if (markdown == rejectedPart.text) TelegramApiResponse(
                 HttpStatusCode.BadRequest,
-                "rejected"
+                """{"ok":false,"error_code":400}""",
             ) else successfulTelegramResponse()
         }
         coEvery {
-            telegramService.sendMessageForToken(
-                BOT_TOKEN,
-                CHAT_ID,
-                any(),
-                null
-            )
+            telegramService.sendMessageForToken(BOT_TOKEN, CHAT_ID, any(), null)
         } returns successfulTelegramResponse()
 
-        worker.scanAndExecute()
-        worker.scanAndExecute()
+        poller.start()
+        try {
+            worker.scanAndExecute()
+            worker.scanAndExecute()
+            awaitProactiveOutboxDrained()
 
-        coVerifyOrder {
-            telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, match { it.markdown == parts[0].text }, null)
-            telegramService.sendRichMessageForToken(
-                BOT_TOKEN,
-                CHAT_ID,
-                match { it.markdown == rejectedPart.text },
-                null
-            )
-            telegramService.sendMessageForToken(BOT_TOKEN, CHAT_ID, any(), null)
-            telegramService.sendRichMessageForToken(
-                BOT_TOKEN,
-                CHAT_ID,
-                match { it.markdown == parts.last().text },
-                null
-            )
+            coVerifyOrder {
+                telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, match { it.markdown == parts[0].text }, null)
+                telegramService.sendRichMessageForToken(
+                    BOT_TOKEN,
+                    CHAT_ID,
+                    match { it.markdown == rejectedPart.text },
+                    null,
+                )
+                telegramService.sendMessageForToken(BOT_TOKEN, CHAT_ID, any(), null)
+                telegramService.sendRichMessageForToken(
+                    BOT_TOKEN,
+                    CHAT_ID,
+                    match { it.markdown == parts.last().text },
+                    null,
+                )
+            }
+            coVerify(exactly = 1) { agentService.executeStatelessTurn(any()) }
+            assertTrue(scheduledTaskService.listTasks().isEmpty())
+        } finally {
+            poller.closeAndJoin()
         }
-        coVerify(exactly = 1) { agentService.sendMessage(any<String>()) }
-        assertTrue(scheduledTaskService.listTasks().isEmpty())
     }
 
     @Test
-    fun `scheduled temporary error stops remaining delivery without replay`() = runBlocking {
+    fun `scheduled rate limit error recovers via persistent outbox without replaying task`() = runBlocking {
+        val poller = newPoller()
+        outboxSignaler = poller::signalOutboxForBot
         settingsChangeCoordinator.replaceSettingsForTest(enabledSettings())
         scheduledTaskService.createTask(
-            "stop-error",
+            "recover-429",
             fixedInstant.minusSeconds(1).toEpochMilli(),
             LoopMode.ONCE,
-            CHAT_ID
+            CHAT_ID,
         )
         clearMocks(agentService, telegramService)
         allowReadyServiceScope(agentService)
-        coEvery { agentService.sendMessage(any<String>()) } returns "x".repeat(70000)
+        coEvery { telegramService.getUpdatesForToken(any(), any(), any()) } returns GetUpdatesResponse(ok = true)
+        coEvery { agentService.executeStatelessTurn(any()) } returns "**429恢复结果**"
+        val sendCalls = AtomicInteger(0)
         coEvery {
             telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, any(), null)
-        } returns TelegramApiResponse(HttpStatusCode.TooManyRequests, """{"ok":false,"error_code":429}""")
+        } coAnswers {
+            if (sendCalls.getAndIncrement() == 0) {
+                TelegramApiResponse(
+                    HttpStatusCode.TooManyRequests,
+                    """{"ok":false,"error_code":429,"parameters":{"retry_after":1}}""",
+                )
+            } else {
+                successfulTelegramResponse()
+            }
+        }
 
-        worker.scanAndExecute()
-        worker.scanAndExecute()
+        poller.start()
+        try {
+            worker.scanAndExecute()
+            worker.scanAndExecute()
+            awaitProactiveOutboxDrained()
 
-        coVerify(exactly = 1) { agentService.sendMessage(any<String>()) }
-        coVerify(exactly = 1) { telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, any(), null) }
-        coVerify(exactly = 0) { telegramService.sendMessageForToken(any(), any(), any(), any()) }
+            assertEquals(2, sendCalls.get())
+            coVerify(exactly = 1) { agentService.executeStatelessTurn(any()) }
+            coVerify(exactly = 0) { telegramService.sendMessageForToken(any(), any(), any(), any()) }
+        } finally {
+            poller.closeAndJoin()
+        }
     }
 
     @Test
-    fun `scheduled token rotation stops remaining delivery without replay`() = runBlocking {
+    fun `scheduled token rotation stops remaining delivery and drops mid-turn rotated output without replay`() = runBlocking {
+        val poller = newPoller()
+        outboxSignaler = poller::signalOutboxForBot
         settingsChangeCoordinator.replaceSettingsForTest(enabledSettings())
         scheduledTaskService.createTask(
             "stop-rotation",
             fixedInstant.minusSeconds(1).toEpochMilli(),
             LoopMode.ONCE,
-            CHAT_ID
+            CHAT_ID,
         )
         clearMocks(agentService, telegramService)
         allowReadyServiceScope(agentService)
-        coEvery { agentService.sendMessage(any<String>()) } returns "x".repeat(70000)
+        coEvery { telegramService.getUpdatesForToken(any(), any(), any()) } returns GetUpdatesResponse(ok = true)
+        coEvery { agentService.executeStatelessTurn(any()) } returns "x".repeat(70000)
+        val firstSent = CompletableDeferred<Unit>()
         coEvery { telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, any(), null) } coAnswers {
-            settingsChangeCoordinator.replaceSettingsForTest(enabledSettings().copy(telegramToken = "100:rotated"))
+            rotateTelegramToken("100:rotated")
+            firstSent.complete(Unit)
             successfulTelegramResponse()
         }
 
-        worker.scanAndExecute()
+        poller.start()
+        try {
+            worker.scanAndExecute()
+            withTimeout(5.seconds) { firstSent.await() }
+            awaitProactiveOutboxDrained()
+            worker.scanAndExecute()
+
+            coVerify(exactly = 1) { agentService.executeStatelessTurn(any()) }
+            coVerify(exactly = 1) { telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, any(), null) }
+            coVerify(exactly = 0) { telegramService.sendRichMessageForToken("100:rotated", any(), any(), any()) }
+            coVerify(exactly = 0) { telegramService.sendMessageForToken(any(), any(), any(), any()) }
+        } finally {
+            poller.closeAndJoin()
+        }
+
+        // 若在 executeStatelessTurn 执行期间 Token 已轮换，直接不写入 Outbox
+        settingsChangeCoordinator.replaceSettingsForTest(enabledSettings().copy(telegramToken = "100:before-turn"))
+        scheduledTaskService.createTask(
+            "rotate-during-turn",
+            fixedInstant.minusSeconds(1).toEpochMilli(),
+            LoopMode.ONCE,
+            CHAT_ID,
+        )
+        signaledBots.clear()
+        outboxSignaler = { signaledBots += it }
+        coEvery { agentService.executeStatelessTurn(any()) } coAnswers {
+            rotateTelegramToken("100:after-turn")
+            "stale-turn-output"
+        }
+
         worker.scanAndExecute()
 
-        coVerify(exactly = 1) { agentService.sendMessage(any<String>()) }
-        coVerify(exactly = 1) { telegramService.sendRichMessageForToken(BOT_TOKEN, CHAT_ID, any(), null) }
-        coVerify(exactly = 0) { telegramService.sendRichMessageForToken("100:rotated", any(), any(), any()) }
-        coVerify(exactly = 0) { telegramService.sendMessageForToken(any(), any(), any(), any()) }
+        assertTrue(updatesRepository.getPendingProactiveMessages("100").isEmpty())
+        assertTrue(signaledBots.isEmpty())
     }
 
     @Test
@@ -374,17 +439,44 @@ class ScheduledTaskWorkerTest {
         stopFailure.get()?.let { throw it }
         scanFailure.get()?.let { throw it }
         assertEquals(listOf(existingId), scheduledTaskService.listTasks().map { it.id })
-        coVerify(exactly = 0) { agentService.sendMessage(any<String>()) }
+        coVerify(exactly = 0) { agentService.executeStatelessTurn(any()) }
     }
 
-    private fun newWorker(taskService: ScheduledTaskService): ScheduledTaskWorker = ScheduledTaskWorker(
+    private fun newWorker(
+        taskService: ScheduledTaskService,
+        signalOutbox: (String) -> Unit = { outboxSignaler(it) },
+    ): ScheduledTaskWorker = ScheduledTaskWorker(
         parentScope = parentScope,
         scheduledTaskService = taskService,
+        updatesRepository = updatesRepository,
+        agentService = agentService,
+        settingsChangeCoordinator = settingsChangeCoordinator,
+        signalOutbox = signalOutbox,
+        clock = clock,
+    )
+
+    private fun newPoller(): MessagePoller = MessagePoller(
+        parentScope = parentScope,
         telegramService = telegramService,
         agentService = agentService,
         settingsChangeCoordinator = settingsChangeCoordinator,
-        clock = clock,
+        updatesRepository = updatesRepository,
+        modelSwitchBarrier = modelSwitchBarrier,
     )
+
+    private suspend fun awaitProactiveOutboxDrained() {
+        withTimeout(8.seconds) {
+            while (updatesRepository.getPendingProactiveMessages("100").isNotEmpty()) {
+                yield()
+                delay(10.milliseconds)
+            }
+        }
+    }
+
+    private fun rotateTelegramToken(newToken: String) {
+        settingsChangeCoordinator.updateSettings { enabledSettings().copy(telegramToken = newToken) }
+        modelSwitchBarrier.completeSettingsThrough(settingsChangeCoordinator.settingsUpdateFlow.value.switchGeneration)
+    }
 
     private suspend fun closeWorkerAndWait() {
         worker.requestStop()
@@ -396,6 +488,7 @@ class ScheduledTaskWorkerTest {
             .get(worker) as ReentrantLock
 
     private fun allowReadyServiceScope(agent: AgentService) {
+        every { agent.resetSession() } returns CompletableDeferred(Unit)
         coEvery { agent.withReadyService<Any?>(any()) } coAnswers {
             firstArg<suspend (AgentService) -> Any?>().invoke(agent)
         }
@@ -421,7 +514,7 @@ class ScheduledTaskWorkerTest {
 
         fun enabledSettings(): AppSettings = AppSettings(
             telegramToken = BOT_TOKEN,
-            ai = AISettings(agentEnabled = true, agentChatId = CHAT_ID),
+            ai = AISettings(geminiApiKey = "test-key", agentEnabled = true, agentChatId = CHAT_ID),
         )
     }
 }

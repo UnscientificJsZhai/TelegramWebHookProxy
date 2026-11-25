@@ -249,6 +249,19 @@ abstract class AgentService {
     abstract suspend fun sendMessage(text: String?, mediaData: List<MediaData>): String
 
     /**
+     * 在不读取也不修改私聊历史记录的独立临时上下文中执行单次无状态回合。
+     *
+     * 默认实现委派给 [sendMessage] 以便轻量测试替身兼容；具体提供商实现（OpenAI / Gemini）使用仅含系统提示词、
+     * 已批准技能说明与本轮输入的局部消息列表在会话锁外执行网络及工具循环，避免污染或阻塞用户私聊会话。
+     *
+     * @param prompt 本次无状态回合要执行的指令文本。
+     * @return 模型生成的最终回复文本；未生成可返回内容时返回空字符串。
+     * @throws AgentTurnFailedException 当本轮未完成（包括工具调用轮次超限）时抛出。
+     * @throws CancellationException 当调用协程或底层 I/O 被取消时原样抛出。
+     */
+    open suspend fun executeStatelessTurn(prompt: String): String = sendMessage(prompt, emptyList())
+
+    /**
      * 在当前可安全使用的服务实例上执行一个完整的挂起操作。
      *
      * 默认实现将当前服务实例传给 [block]。委派实现会在其模型切换屏障内选择当前底层服务，因而调用方可将

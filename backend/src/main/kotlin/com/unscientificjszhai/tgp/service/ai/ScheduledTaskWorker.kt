@@ -1,19 +1,19 @@
 package com.unscientificjszhai.tgp.service.ai
 
-import com.unscientificjszhai.tgp.models.InputRichMessage
 import com.unscientificjszhai.tgp.models.ScheduledTask
+import com.unscientificjszhai.tgp.repository.PendingProactiveTelegramMessage
+import com.unscientificjszhai.tgp.repository.UpdatesRepository
+import com.unscientificjszhai.tgp.repository.botIdFromTelegramToken
+import com.unscientificjszhai.tgp.repository.telegramTokenOutboxFingerprint
 import com.unscientificjszhai.tgp.service.ActiveTelegramBotUnavailableException
+import com.unscientificjszhai.tgp.service.MessagePoller
 import com.unscientificjszhai.tgp.service.SettingsChangeCoordinator
 import com.unscientificjszhai.tgp.service.TelegramBotLease
-import com.unscientificjszhai.tgp.service.TelegramService
 import com.unscientificjszhai.tgp.service.ai.agent.AgentConfigurationNotReadyException
 import com.unscientificjszhai.tgp.service.ai.agent.AgentService
 import com.unscientificjszhai.tgp.service.ai.agent.AgentTurnFailedException
-import com.unscientificjszhai.tgp.service.isTelegramAccepted
-import com.unscientificjszhai.tgp.service.isPermanentTelegramRejection
 import com.unscientificjszhai.tgp.utils.SafeLogging
 import com.unscientificjszhai.tgp.utils.TelegramRichTextChunks
-import com.unscientificjszhai.tgp.utils.TelegramTextChunks
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.slf4j.LoggerFactory
 import java.time.Clock
+import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -37,14 +38,15 @@ import kotlin.time.Duration.Companion.minutes
  * 扫描并执行 [ScheduledTaskService] 中已到期的任务。
  *
  * worker 独占扫描、执行去重和协程生命周期；任务状态的加载、CRUD 与耐久事务全部委托给
- * [ScheduledTaskService]。依赖方向固定为 worker 到 Agent、Telegram 和任务服务，Agent 工具只反向使用不含
- * worker 生命周期的 [ScheduledTaskService]，因此无需 Provider 打断循环。
+ * [ScheduledTaskService]。到期任务通过无状态代理回合执行，并将非空输出持久化入队至统一 Outbox 由
+ * [MessagePoller] 负责断点续传与 429 恢复。
  *
  * @param parentScope worker 根任务继承的应用协程作用域。
  * @param scheduledTaskService 提供任务查询与耐久预消费事务的服务。
- * @param telegramService 投递任务执行结果的 Telegram 服务。
- * @param agentService 执行定时任务指令的 Agent 服务。
+ * @param updatesRepository 持久化主动 Telegram 消息 outbox 的仓储。
+ * @param agentService 执行定时任务无状态回合的 Agent 服务。
  * @param settingsChangeCoordinator 捕获当前 Agent 会话与 Telegram Bot 租约的设置协调器。
+ * @param signalOutbox 入队成功后唤醒对应机器人 Outbox 的回调。
  * @param startImmediately 构造完成后是否立即启动扫描。
  * @param clock 提供服务器当前时间的时钟。
  * @param deadlines 限制已准入定时任务完整执行链路的时限。
@@ -53,37 +55,33 @@ import kotlin.time.Duration.Companion.minutes
 class ScheduledTaskWorker private constructor(
     parentScope: CoroutineScope,
     private val scheduledTaskService: ScheduledTaskService,
-    private val telegramService: TelegramService,
+    private val updatesRepository: UpdatesRepository,
     private val agentService: AgentService,
     private val settingsChangeCoordinator: SettingsChangeCoordinator,
+    private val signalOutbox: (String) -> Unit,
     startImmediately: Boolean,
     private val clock: Clock,
     private val deadlines: AgentExecutionDeadlines,
 ) : AutoCloseable {
     /**
      * 创建应用级 worker；应用模块在完成停止编排注册后显式调用 [start]。
-     *
-     * @param parentScope worker 根任务继承的应用协程作用域。
-     * @param scheduledTaskService 提供任务查询与耐久预消费事务的服务。
-     * @param telegramService 投递任务执行结果的 Telegram 服务。
-     * @param agentService 执行定时任务指令的 Agent 服务。
-     * @param settingsChangeCoordinator 捕获当前 Agent 会话与 Telegram Bot 租约的设置协调器。
-     * @param deadlines 限制已准入定时任务完整执行链路的时限。
      */
     @Inject
     internal constructor(
         parentScope: CoroutineScope,
         scheduledTaskService: ScheduledTaskService,
-        telegramService: TelegramService,
+        updatesRepository: UpdatesRepository,
+        messagePoller: MessagePoller,
         agentService: AgentService,
         settingsChangeCoordinator: SettingsChangeCoordinator,
         deadlines: AgentExecutionDeadlines,
     ) : this(
         parentScope,
         scheduledTaskService,
-        telegramService,
+        updatesRepository,
         agentService,
         settingsChangeCoordinator,
+        messagePoller::signalOutboxForBot,
         false,
         Clock.systemDefaultZone(),
         deadlines,
@@ -91,31 +89,24 @@ class ScheduledTaskWorker private constructor(
 
     /**
      * 为确定性测试创建默认不自动启动的 worker。
-     *
-     * @param parentScope worker 根任务继承的测试协程作用域。
-     * @param scheduledTaskService 提供任务查询与耐久预消费事务的服务。
-     * @param telegramService 投递任务执行结果的 Telegram 服务。
-     * @param agentService 执行定时任务指令的 Agent 服务。
-     * @param settingsChangeCoordinator 捕获当前 Agent 会话与 Telegram Bot 租约的设置协调器。
-     * @param clock 提供确定性当前时间的时钟。
-     * @param startImmediately 构造完成后是否立即启动扫描。
-     * @param deadlines 限制已准入定时任务完整执行链路的时限。
      */
     internal constructor(
         parentScope: CoroutineScope,
         scheduledTaskService: ScheduledTaskService,
-        telegramService: TelegramService,
+        updatesRepository: UpdatesRepository,
         agentService: AgentService,
         settingsChangeCoordinator: SettingsChangeCoordinator,
+        signalOutbox: (String) -> Unit = {},
         clock: Clock = Clock.systemDefaultZone(),
         startImmediately: Boolean = false,
         deadlines: AgentExecutionDeadlines = AgentExecutionDeadlines(),
     ) : this(
         parentScope,
         scheduledTaskService,
-        telegramService,
+        updatesRepository,
         agentService,
         settingsChangeCoordinator,
+        signalOutbox,
         startImmediately,
         clock,
         deadlines,
@@ -228,11 +219,11 @@ class ScheduledTaskWorker private constructor(
                         val preparedTask = prepareTaskForExecution(task, authorization.telegramLease)
                             ?: return@withTimeout
                         logger.info("Executing precommitted task {}", preparedTask.task.id)
-                        val result = readyAgent.sendMessage(
+                        val result = readyAgent.executeStatelessTurn(
                             "以下是一个定时任务指令：\n${preparedTask.task.instruction}\n\n请直接执行并返回结果。",
                         )
                         if (result.isNotBlank()) {
-                            deliverTaskResult(preparedTask.task, preparedTask.telegramLease.token, result)
+                            enqueueTaskResult(preparedTask.task, preparedTask.telegramLease.token, result)
                         }
                     }
                 } catch (_: TimeoutCancellationException) {
@@ -327,57 +318,51 @@ class ScheduledTaskWorker private constructor(
     }
 
     /**
-     * 尽力分块投递已完成的任务结果，并在每块前重新确认 token。
-     *
-     * @param task 已耐久预消费并完成 Agent 执行的任务。
-     * @param token 任务准入时捕获的 Telegram Bot token。
-     * @param result Agent 返回的任务执行结果。
+     * 在确认准入时的 Token 与目标会话仍有效后，将任务结果原子持久化入队至统一 Outbox 并唤醒投递器。
      */
-    private suspend fun deliverTaskResult(task: ScheduledTask, token: String, result: String) {
+    private fun enqueueTaskResult(task: ScheduledTask, expectedToken: String, result: String) {
         try {
             val fullText = "⏰ 定时任务执行结果：\n\n$result"
-            for ((text, sourceStart, sourceEnd, format) in TelegramRichTextChunks.plan(fullText)) {
-                if (!isTaskResultTokenCurrent(token)) {
-                    logger.info("Stopping task result delivery for {} because its bot token changed", task.id)
-                    return
+            val deliveryPlan = TelegramRichTextChunks.plan(fullText)
+            val messageId = "sched:${task.id.take(48)}:${UUID.randomUUID()}"
+            val enqueuedBotId = settingsChangeCoordinator.withActiveTelegramBotSettingsLease { telegramLease, settings ->
+                val currentAgentChatId = settings.ai
+                    ?.takeIf { it.agentEnabled }
+                    ?.agentChatId
+                if (telegramLease.token != expectedToken || currentAgentChatId != task.agentChatId) {
+                    logger.info(
+                        "Skipping outbox enqueue for task {} because token or target chat changed during execution",
+                        task.id,
+                    )
+                    return@withActiveTelegramBotSettingsLease null
                 }
-                val response = if (format != null) {
-                    telegramService.sendRichMessageForToken(token, task.agentChatId, InputRichMessage(markdown = text))
-                } else {
-                    telegramService.sendMessageForToken(token, task.agentChatId, text)
-                }
-                if (response.isTelegramAccepted()) continue
-                if (format == null || !response.isPermanentTelegramRejection()) {
-                    logger.warn("Telegram did not accept task result chunk for {}", task.id)
-                    return
-                }
-                logger.warn("Telegram 明确拒绝定时任务 {} 的富片段，尝试以普通消息投递该部分原文。", task.id)
-                for (plain in TelegramTextChunks.split(fullText.substring(sourceStart, sourceEnd))) {
-                    if (!isTaskResultTokenCurrent(token)) {
-                        logger.info("Stopping task result delivery for {} because its bot token changed", task.id)
-                        return
-                    }
-                    if (!telegramService.sendMessageForToken(token, task.agentChatId, plain).isTelegramAccepted()) {
-                        logger.warn("Telegram 未接受定时任务 {} 的普通降级片段，停止本次结果投递。", task.id)
-                        return
-                    }
-                }
+                val botId = telegramLease.token.botIdFromTelegramToken() ?: return@withActiveTelegramBotSettingsLease null
+                val enqueued = updatesRepository.enqueueProactiveTelegramMessage(
+                    botId = botId,
+                    message = PendingProactiveTelegramMessage(
+                        messageId = messageId,
+                        chatId = task.agentChatId,
+                        tokenFingerprint = telegramTokenOutboxFingerprint(telegramLease.token),
+                        text = fullText,
+                        deliveryPlan = deliveryPlan,
+                    ),
+                )
+                botId.takeIf { enqueued }
             }
+            if (enqueuedBotId != null) {
+                signalOutbox(enqueuedBotId)
+            }
+        } catch (_: ActiveTelegramBotUnavailableException) {
+            logger.info("Skipping outbox enqueue for task {} because active Telegram bot is unavailable", task.id)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.error(
-                "Failed to send task result for {}; category={}",
+                "Failed to persist proactive outbox message for task {}; category={}",
                 task.id,
                 SafeLogging.failureCategory(e).wireName,
             )
         }
-    }
-
-    private fun isTaskResultTokenCurrent(token: String): Boolean = try {
-        settingsChangeCoordinator.withActiveTelegramBotLease { lease -> lease.token == token }
-    } catch (_: ActiveTelegramBotUnavailableException) {
-        false
     }
 
     /** 关闭扫描准入并取消 worker 拥有的全部协程。 */
