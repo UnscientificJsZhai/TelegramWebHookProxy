@@ -22,12 +22,13 @@ export function useModels(settings: AppSettings, reloadEpoch: number) {
     const ai = settings.ai;
     const provider = ai?.provider;
     const configured = !!(provider === 'GEMINI' ? ai?.geminiApiKey.trim() : ai?.openAiApiKey.trim());
-    // A changed saved connection immediately hides the previous provider's options, even before the effect runs.
+    // 已保存连接变更（含轮换同为脱敏占位符的密钥使 reloadEpoch 递增）时立即隐藏旧连接模型，手动 refresh 仍保留当前模型。
     const connectionKey = JSON.stringify([
         provider, provider === 'GEMINI' ? ai?.geminiApiKey : ai?.openAiApiKey,
         provider === 'OPENAI' ? ai?.openAiBaseUrl : null, settings.proxy, ai?.selectedModel, ai?.agentEnabled,
+        reloadEpoch,
     ]);
-    const requestKey = JSON.stringify([connectionKey, reloadEpoch, refreshEpoch]);
+    const requestKey = JSON.stringify([connectionKey, refreshEpoch]);
     const [result, setResult] = useState<{ key: string; connectionKey: string; state: ModelListState } | null>(null);
 
     useEffect(() => {

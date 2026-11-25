@@ -74,7 +74,12 @@ const isValidMcpUrl = (value: string): boolean => {
     }
 };
 
-export const validateMcpServers = (servers: MCPServerConfig[]): boolean => {
+const REDACTED_HEADER_PLACEHOLDER = '__TGP_REDACTED__';
+
+export const validateMcpServers = (
+    servers: MCPServerConfig[],
+    savedServerNames?: ReadonlySet<string>,
+): boolean => {
     if (servers.length > MAX_MCP_SERVERS) return false;
     const names = new Set<string>();
     return servers.every(server => {
@@ -83,6 +88,13 @@ export const validateMcpServers = (servers: MCPServerConfig[]): boolean => {
         if (headers === null || !mcpServerName.test(server.name)) return false;
         if (names.has(server.name)) return false;
         names.add(server.name);
+        if (
+            savedServerNames !== undefined &&
+            !savedServerNames.has(server.name) &&
+            Object.values(headers).includes(REDACTED_HEADER_PLACEHOLDER)
+        ) {
+            return false;
+        }
         return isValidMcpUrl(server.url) && validateMcpHeaders(headers);
     });
 };

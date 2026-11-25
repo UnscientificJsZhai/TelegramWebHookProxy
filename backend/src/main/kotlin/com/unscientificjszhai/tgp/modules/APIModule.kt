@@ -510,11 +510,14 @@ private suspend fun ApplicationCall.commitSettingsUpdate(
             replacesHistoricalInvalidOpenAiBaseUrl = replacesHistoricalInvalidOpenAiBaseUrl,
             replacesHistoricalInvalidHttpToolSettings = replacesHistoricalInvalidHttpToolSettings,
         ) { current ->
-            transform(current).clearSelectedModelWhenProviderOrApiKeyChanges(current).also { proposed ->
-                application.attributes.getOrNull(accessControlServiceKey)?.requireConfirmation(
-                    proposed.accessControl, peerIp(), accessLossConfirmed(),
-                )
-            }
+            transform(current)
+                .resolveRedactedSecrets(current)
+                .clearSelectedModelWhenProviderOrApiKeyChanges(current)
+                .also { proposed ->
+                    application.attributes.getOrNull(accessControlServiceKey)?.requireConfirmation(
+                        proposed.accessControl, peerIp(), accessLossConfirmed(),
+                    )
+                }
         }
     } catch (_: AccessLossConfirmationRequired) {
         respondAccessLossConfirmation()
@@ -568,13 +571,13 @@ private fun ApplicationCall.appendSettingsVersion(
     )
 }
 
-/** 使用完整严格 JSON 表示返回设置，使响应可作为下一次 PUT 的完整请求体。 */
+/** 使用完整严格 JSON 表示返回脱敏后的设置，使响应可作为下一次 PUT 的完整请求体。 */
 private suspend fun ApplicationCall.respondCompleteSettings(
     settings: AppSettings,
     status: HttpStatusCode = HttpStatusCode.OK
 ) {
     respondText(
-        strictSettingsJson.encodeToString(settings),
+        strictSettingsJson.encodeToString(settings.redactSecretsForApiResponse()),
         ContentType.Application.Json,
         status,
     )

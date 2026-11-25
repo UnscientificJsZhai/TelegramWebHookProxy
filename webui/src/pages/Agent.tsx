@@ -43,10 +43,11 @@ export default function Agent() {
         <AgentSettings initial={snapshot}/>}</SettingsGate></>;
 }
 
-function SaveButton({label, changed, onSave, disabled, saving, invalid = false}: {
+function SaveButton({label, changed, onSave, onReset, disabled, saving, invalid = false}: {
     label: string;
     changed: boolean;
     onSave: () => void;
+    onReset?: () => void;
     disabled: boolean;
     saving: boolean;
     invalid?: boolean;
@@ -55,9 +56,14 @@ function SaveButton({label, changed, onSave, disabled, saving, invalid = false}:
         <Typography variant="caption" color={changed ? 'primary' : 'text.secondary'}>
             {changed ? '有未保存修改' : '已与配置同步'}
         </Typography>
-        <Button variant="contained" size="small" disabled={disabled || !changed || invalid} onClick={onSave}>
-            {saving ? '正在保存…' : label}
-        </Button>
+        <Stack direction="row" sx={{gap: 1}}>
+            {changed && onReset && <Button color="secondary" size="small" disabled={disabled} onClick={onReset}>
+                撤销修改
+            </Button>}
+            <Button variant="contained" size="small" disabled={disabled || !changed || invalid} onClick={onSave}>
+                {saving ? '正在保存…' : label}
+            </Button>
+        </Stack>
     </Stack>;
 }
 
@@ -108,6 +114,9 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
         skillEditing,
     })) {
         const nextAi = initial.settings.ai ?? DEFAULT_AI_SETTINGS;
+        if (initial.etag !== saved.etag) {
+            setModelReloadEpoch(previous => previous + 1);
+        }
         setObservedInitial(initial);
         setSaved(initial);
         setDraft(nextAi);
@@ -140,7 +149,7 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
             if (connectionChanged || group === 'model') setModelDraft(null);
             if (group === 'policy') setInterval(String(nextAi.autoCleanContextIntervalMinutes));
             setNotice({
-                message: connectionChanged ? '服务凭据已保存，请选择模型。' : '配置已保存',
+                message: connectionChanged && !nextAi.selectedModel ? '服务凭据已保存，请选择模型。' : '配置已保存',
                 severity: 'success'
             });
             return true;
@@ -221,6 +230,16 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
                     </Stack>
                     <SaveButton label="保存服务凭据" changed={credentialsDirty || fastModeDirty || reasoningDirty || transcriptionDirty} disabled={disabled}
                                 saving={saving === 'credentials'}
+                                onReset={() => setDraft(previous => ({
+                                    ...previous,
+                                    provider: baseline.provider,
+                                    geminiApiKey: baseline.geminiApiKey,
+                                    openAiApiKey: baseline.openAiApiKey,
+                                    openAiBaseUrl: baseline.openAiBaseUrl,
+                                    openAiFastMode: baseline.openAiFastMode,
+                                    openAiReasoningEffort: baseline.openAiReasoningEffort,
+                                    openAiTranscriptionModel: baseline.openAiTranscriptionModel,
+                                }))}
                                 onSave={() => void saveGroup({
                                     ...(credentialsDirty ? credentials : {}),
                                     ...(fastModeDirty ? {openAiFastMode: draft.openAiFastMode} : {}),

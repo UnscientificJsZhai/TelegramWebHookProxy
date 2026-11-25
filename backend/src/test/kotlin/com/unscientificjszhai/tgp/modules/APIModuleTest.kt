@@ -473,6 +473,10 @@ class APIModuleTest {
             ),
         )
 
+        val expectedRedacted = testSettings.copy(
+            telegramToken = REDACTED_SECRET_VALUE,
+            ai = testSettings.ai!!.copy(geminiApiKey = REDACTED_SECRET_VALUE),
+        )
         val revision = currentSettingsETag()
         client.put("/api/settings") {
             header(HttpHeaders.IfMatch, revision)
@@ -480,7 +484,7 @@ class APIModuleTest {
             setBody(completeSettingsJson.encodeToString(testSettings))
         }.apply {
             assertEquals(HttpStatusCode.OK, status)
-            assertEquals(testSettings, Json.decodeFromString<AppSettings>(bodyAsText()))
+            assertEquals(expectedRedacted, Json.decodeFromString<AppSettings>(bodyAsText()))
             assertEquals(
                 "\"${repository.currentSettingsSnapshot().revision}\"",
                 headers[HttpHeaders.ETag],
@@ -495,10 +499,10 @@ class APIModuleTest {
             )
             val receivedSettings = Json.decodeFromString<AppSettings>(bodyAsText())
 
-            assertEquals("api_token", receivedSettings.telegramToken)
+            assertEquals(REDACTED_SECRET_VALUE, receivedSettings.telegramToken)
             assertEquals("456", receivedSettings.chatId)
             assertEquals(true, receivedSettings.ai?.agentEnabled)
-            assertEquals("test_gemini_key", receivedSettings.ai?.geminiApiKey)
+            assertEquals(REDACTED_SECRET_VALUE, receivedSettings.ai?.geminiApiKey)
             assertEquals("system prompt", receivedSettings.ai?.globalContext)
         }
         assertEquals(testSettings, repository.settingsFlow.value)
@@ -1286,25 +1290,27 @@ class APIModuleTest {
         withTestApi { repository, _, _ ->
             val settings =
                 AppSettings(proxy = ProxySettings("proxy.example.com", 1080, ProxyType.SOCKS, "user", "päss"))
+            val expectedRedactedProxy = settings.proxy!!.copy(password = REDACTED_SECRET_VALUE)
             client.put("/api/settings") {
                 header(HttpHeaders.IfMatch, currentSettingsETag())
                 contentType(ContentType.Application.Json)
                 setBody(completeSettingsJson.encodeToString(settings))
             }.apply {
                 assertEquals(HttpStatusCode.OK, status)
-                assertEquals(settings.proxy, Json.decodeFromString<AppSettings>(bodyAsText()).proxy)
+                assertEquals(expectedRedactedProxy, Json.decodeFromString<AppSettings>(bodyAsText()).proxy)
             }
+            assertEquals(settings.proxy, repository.settingsFlow.value.proxy)
             client.patch("/api/settings") {
                 header(HttpHeaders.IfMatch, currentSettingsETag())
                 contentType(ContentType.Application.Json)
                 setBody("""{"proxy":{"password":"new-password"}}""")
             }.apply {
                 assertEquals(HttpStatusCode.OK, status)
-                assertEquals("new-password", Json.decodeFromString<AppSettings>(bodyAsText()).proxy?.password)
+                assertEquals(REDACTED_SECRET_VALUE, Json.decodeFromString<AppSettings>(bodyAsText()).proxy?.password)
             }
-            assertEquals(settings.proxy!!.copy(password = "new-password"), repository.settingsFlow.value.proxy)
+            assertEquals(settings.proxy.copy(password = "new-password"), repository.settingsFlow.value.proxy)
             assertEquals(
-                repository.settingsFlow.value.proxy,
+                expectedRedactedProxy,
                 Json.decodeFromString<AppSettings>(client.get("/api/settings").bodyAsText()).proxy,
             )
         }
@@ -1616,11 +1622,13 @@ class APIModuleTest {
             proxy = ProxySettings("proxy.example.com", 1080, ProxyType.HTTP, username = null, password = null),
             ai = AISettings(),
         )
+        val expectedRedacted = original.copy(telegramToken = REDACTED_SECRET_VALUE)
         repository.replaceSettingsForTest(original)
 
         val getResponse = client.get("/api/settings")
         assertEquals(HttpStatusCode.OK, getResponse.status)
         val body = getResponse.bodyAsText()
+        assertFalse(body.contains("100:roundtrip"))
         assertTrue(body.contains("\"username\":null"))
         assertTrue(body.contains("\"password\":null"))
         assertTrue(body.contains("\"httpToolSettings\""))
@@ -1632,10 +1640,202 @@ class APIModuleTest {
             setBody(body)
         }.apply {
             assertEquals(HttpStatusCode.OK, status)
-            assertEquals(original, completeSettingsJson.decodeFromString<AppSettings>(bodyAsText()))
+            assertEquals(expectedRedacted, completeSettingsJson.decodeFromString<AppSettings>(bodyAsText()))
         }
         assertEquals(original, repository.settingsFlow.value)
     }
+
+    @Test
+    fun `settings API redacts all configured secrets in responses while preserving plaintext on roundtrip writes`() =
+        withTestApi { repository, _, configFile ->
+            val saved = AppSettings(
+                telegramToken = "100:real-bot-token",
+                chatId = "42",
+                proxy = ProxySettings("proxy.example.com", 8080, ProxyType.HTTP, "alice", "real-proxy-pass"),
+                ai = AISettings(
+                    provider = AIProvider.OPENAI,
+                    geminiApiKey = "real-gemini-key",
+                    openAiApiKey = "real-openai-key",
+                    selectedModel = "gpt-4.1",
+                    mcpServers = listOf(
+                        MCPServerConfig(
+                            name = "ops",
+                            url = "https://mcp.example.com/v1",
+                            headers = mapOf("Authorization" to "Bearer real-mcp-secret"),
+                        ),
+                    ),
+                ),
+            )
+            repository.replaceSettingsForTest(saved)
+
+            fun assertWireBodyContainsNoSecrets(wireBody: String) {
+                assertFalse(wireBody.contains("real-bot-token"))
+                assertFalse(wireBody.contains("real-proxy-pass"))
+                assertFalse(wireBody.contains("real-gemini-key"))
+                assertFalse(wireBody.contains("real-openai-key"))
+                assertFalse(wireBody.contains("real-mcp-secret"))
+            }
+
+            val getResponse = client.get("/api/settings")
+            assertEquals(HttpStatusCode.OK, getResponse.status)
+            val wireBody = getResponse.bodyAsText()
+            assertWireBodyContainsNoSecrets(wireBody)
+
+            val redacted = completeSettingsJson.decodeFromString<AppSettings>(wireBody)
+            assertEquals(REDACTED_SECRET_VALUE, redacted.telegramToken)
+            assertEquals("alice", redacted.proxy?.username)
+            assertEquals(REDACTED_SECRET_VALUE, redacted.proxy?.password)
+            assertEquals(REDACTED_SECRET_VALUE, redacted.ai?.geminiApiKey)
+            assertEquals(REDACTED_SECRET_VALUE, redacted.ai?.openAiApiKey)
+            assertEquals(mapOf("Authorization" to REDACTED_SECRET_VALUE), redacted.ai?.mcpServers?.single()?.headers)
+
+            // 兼容聊天更新接口响应同样对全部敏感字段脱敏
+            val chatUpdateResponse = client.post("/api/settings/chat") {
+                header(HttpHeaders.IfMatch, assertNotNull(getResponse.headers[HttpHeaders.ETag]))
+                contentType(ContentType.Application.Json)
+                setBody("""{"chatId":"84"}""")
+            }
+            assertEquals(HttpStatusCode.OK, chatUpdateResponse.status)
+            assertWireBodyContainsNoSecrets(chatUpdateResponse.bodyAsText())
+
+            // 使用脱敏占位符修改 Base URL、代理端口与 MCP URL（含大小写不敏感请求头匹配），真实密钥与已选模型均无损保留
+            val patchResponse = client.patch("/api/settings") {
+                header(HttpHeaders.IfMatch, assertNotNull(chatUpdateResponse.headers[HttpHeaders.ETag]))
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """
+                    {
+                      "telegramToken":"$REDACTED_SECRET_VALUE",
+                      "proxy":{"port":8081,"password":"$REDACTED_SECRET_VALUE"},
+                      "ai":{
+                        "geminiApiKey":"$REDACTED_SECRET_VALUE",
+                        "openAiApiKey":"$REDACTED_SECRET_VALUE",
+                        "openAiBaseUrl":"https://gateway.example.com/v1",
+                        "mcpServers":[
+                          {"name":"ops","url":"https://mcp.example.com/v2","headers":{"authorization":"$REDACTED_SECRET_VALUE"}}
+                        ]
+                      }
+                    }
+                    """.trimIndent(),
+                )
+            }
+            assertEquals(HttpStatusCode.OK, patchResponse.status)
+            assertWireBodyContainsNoSecrets(patchResponse.bodyAsText())
+
+            val afterPatch = repository.settingsFlow.value
+            assertEquals("100:real-bot-token", afterPatch.telegramToken)
+            assertEquals(8081, afterPatch.proxy?.port)
+            assertEquals("real-proxy-pass", afterPatch.proxy?.password)
+            assertEquals("real-gemini-key", afterPatch.ai?.geminiApiKey)
+            assertEquals("real-openai-key", afterPatch.ai?.openAiApiKey)
+            assertEquals("gpt-4.1", afterPatch.ai?.selectedModel)
+            assertEquals(
+                mapOf("authorization" to "Bearer real-mcp-secret"),
+                afterPatch.ai?.mcpServers?.single()?.headers,
+            )
+
+            val diskContent = configFile.readText()
+            assertTrue(diskContent.contains("100:real-bot-token"))
+            assertTrue(diskContent.contains("real-proxy-pass"))
+            assertTrue(diskContent.contains("real-gemini-key"))
+            assertTrue(diskContent.contains("real-openai-key"))
+            assertTrue(diskContent.contains("Bearer real-mcp-secret"))
+            assertFalse(diskContent.contains(REDACTED_SECRET_VALUE))
+        }
+
+    @Test
+    fun `settings API rejects redacted placeholder when target secret slot has no saved value`() =
+        withTestApi { repository, _, configFile ->
+            val initial = AppSettings(
+                telegramToken = "",
+                proxy = ProxySettings("proxy.example.com", 8080, ProxyType.HTTP, null, null),
+                ai = AISettings(
+                    provider = AIProvider.OPENAI,
+                    geminiApiKey = "",
+                    openAiApiKey = "",
+                    mcpServers = listOf(
+                        MCPServerConfig(
+                            name = "ops",
+                            url = "https://mcp.example.com/v1",
+                            headers = mapOf("X-Existing" to "saved-header"),
+                        ),
+                    ),
+                ),
+            )
+            repository.replaceSettingsForTest(initial)
+            val originalDiskContent = configFile.readText()
+            val revision = currentSettingsETag()
+
+            // 空密钥与 null 密码在读取时仍回显为空串与 null，不会误回显为脱敏占位符
+            val initialRedacted = completeSettingsJson.decodeFromString<AppSettings>(client.get("/api/settings").bodyAsText())
+            assertEquals("", initialRedacted.telegramToken)
+            assertEquals(null, initialRedacted.proxy?.password)
+            assertEquals("", initialRedacted.ai?.geminiApiKey)
+            assertEquals("", initialRedacted.ai?.openAiApiKey)
+
+            val invalidPatches = listOf(
+                """{"telegramToken":"$REDACTED_SECRET_VALUE"}""",
+                """{"proxy":{"username":"alice","password":"$REDACTED_SECRET_VALUE"}}""",
+                """{"ai":{"geminiApiKey":"$REDACTED_SECRET_VALUE"}}""",
+                """{"ai":{"openAiApiKey":"$REDACTED_SECRET_VALUE"}}""",
+                """{"ai":{"mcpServers":[{"name":"brand_new","url":"https://mcp.example.com/v1","headers":{"Authorization":"$REDACTED_SECRET_VALUE"}}]}}""",
+                """{"ai":{"mcpServers":[{"name":"ops","url":"https://mcp.example.com/v1","headers":{"X-New-Header":"$REDACTED_SECRET_VALUE"}}]}}""",
+            )
+            for (patch in invalidPatches) {
+                val response = client.patch("/api/settings") {
+                    header(HttpHeaders.IfMatch, revision)
+                    contentType(ContentType.Application.Json)
+                    setBody(patch)
+                }
+                assertEquals(HttpStatusCode.BadRequest, response.status, patch)
+                assertFalse(response.bodyAsText().contains(REDACTED_SECRET_VALUE))
+            }
+
+            assertEquals(initial, repository.settingsFlow.value)
+            assertEquals(originalDiskContent, configFile.readText())
+        }
+
+    @Test
+    fun `settings API allows clearing configured secrets and clears selectedModel when active API key is cleared`() =
+        withTestApi { repository, _, _ ->
+            repository.replaceSettingsForTest(
+                AppSettings(
+                    telegramToken = "100:to-clear",
+                    proxy = ProxySettings("proxy.example.com", 8080, ProxyType.HTTP, "alice", "pass-to-clear"),
+                    ai = AISettings(
+                        provider = AIProvider.OPENAI,
+                        openAiApiKey = "sk-to-clear",
+                        selectedModel = "gpt-4.1",
+                    ),
+                ),
+            )
+
+            val response = client.patch("/api/settings") {
+                header(HttpHeaders.IfMatch, currentSettingsETag())
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """
+                    {
+                      "telegramToken":"",
+                      "proxy":{"username":null,"password":null},
+                      "ai":{"openAiApiKey":""}
+                    }
+                    """.trimIndent(),
+                )
+            }
+            assertEquals(HttpStatusCode.OK, response.status)
+            val body = completeSettingsJson.decodeFromString<AppSettings>(response.bodyAsText())
+            assertEquals("", body.telegramToken)
+            assertEquals(null, body.proxy?.password)
+            assertEquals("", body.ai?.openAiApiKey)
+            assertEquals("", body.ai?.selectedModel)
+
+            val cleared = repository.settingsFlow.value
+            assertEquals("", cleared.telegramToken)
+            assertEquals(null, cleared.proxy?.password)
+            assertEquals("", cleared.ai?.openAiApiKey)
+            assertEquals("", cleared.ai?.selectedModel)
+        }
 
     @Test
     fun `chats endpoints scrub internal exception messages`() = withTestApi { _, telegram, _ ->

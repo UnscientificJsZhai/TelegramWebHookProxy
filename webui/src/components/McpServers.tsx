@@ -49,7 +49,8 @@ export default function McpServers({servers, busy, onSave, onEditingChange}: {
         setAttempted(true);
         const candidate = {...editor.server, headers: parseMcpHeaders(editor.server._headerString ?? '{}') ?? {}};
         const next = editor.index < 0 ? [...servers, candidate] : servers.map((server, index) => index === editor.index ? candidate : server);
-        if (!validateMcpServers(next)) return;
+        const savedNames = new Set(servers.map(server => server.name));
+        if (!validateMcpServers(next, savedNames)) return;
         const clean = next.map(({name, url, headers}) => ({name, url, headers}));
         if (await onSave(clean)) setEditor(null);
     };
@@ -93,9 +94,9 @@ export default function McpServers({servers, busy, onSave, onEditingChange}: {
                              onChange={event => setEditor(editor && {
                                  ...editor,
                                  server: {...editor.server, _headerString: event.target.value}
-                             })} helperText='例如 {"Authorization":"Bearer …"}，所有值必须是字符串。'/>
+                             })} helperText='例如 {"Authorization":"Bearer …"}；已保存请求头显示为 __TGP_REDACTED__，保持不变即复用原值，新建或改名时需填写实际值。'/>
                 {attempted &&
-                    <Alert severity="info">请确认名称唯一、URL 合法，且请求头符合格式；Host 等路由控制头不可覆盖。</Alert>}
+                    <Alert severity="info">请确认名称唯一、URL 合法、请求头格式正确（新建或改名不可使用脱敏占位符），且未覆盖 Host 等路由控制头。</Alert>}
             </Stack></DialogContent>
             <DialogActions><Button onClick={closeEditor} disabled={busy}>取消</Button><Button variant="contained"
                                                                                               onClick={() => void saveEditor()}

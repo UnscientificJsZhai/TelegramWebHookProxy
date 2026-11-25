@@ -2,7 +2,7 @@ import type {Dispatch, ReactElement, ReactNode, SetStateAction} from 'react';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import McpServers from '../components/McpServers';
 import SettingsGate from '../components/SettingsGate';
-import {type AISettings, type AppSettings, DEFAULT_AI_SETTINGS} from '../settings';
+import {type AISettings, type AppSettings, DEFAULT_AI_SETTINGS, REDACTED_SECRET_VALUE} from '../settings';
 import type {VersionedSettings} from '../settingsClient';
 import Agent from './Agent';
 import SkillCatalog from './Skill';
@@ -53,8 +53,12 @@ interface Props {
     children?: ReactNode;
     label?: string;
     value?: unknown;
+    changed?: boolean;
+    notice?: { message: string; severity: string } | null;
     onChange?: (event: { target: { value: string; checked?: boolean } }) => void;
     onSave?: () => void;
+    onReset?: () => void;
+    onClick?: () => void;
     onEditingChange?: (editing: boolean) => void;
 }
 
@@ -174,5 +178,75 @@ describe('Agent 页面外部配置快照同步', () => {
         currentSnapshot = makeSnapshot('"rev-3"', {openAiReasoningEffort: 'max'});
         render();
         expect(fieldValue('推理强度（reasoning_effort）')).toBe('low');
+    });
+
+    it('脱敏密钥被清空后可通过撤销修改恢复为脱敏占位符并清除未保存状态', () => {
+        frames.clear();
+        currentSnapshot = makeSnapshot('"rev-redacted"', {
+            openAiApiKey: REDACTED_SECRET_VALUE,
+            selectedModel: 'runtime-model',
+        });
+        render();
+
+        expect(fieldValue('OpenAI API 密钥')).toBe(REDACTED_SECRET_VALUE);
+        expect(elements.find(element => element.props.label === '保存服务凭据')?.props.changed).toBe(false);
+        expect(elements.find(element => element.props.children === '撤销修改')).toBeUndefined();
+
+        elements.find(element => element.props.label === 'OpenAI API 密钥')
+            ?.props.onChange?.({target: {value: ''}});
+        render();
+
+        expect(fieldValue('OpenAI API 密钥')).toBe('');
+        expect(elements.find(element => element.props.label === '保存服务凭据')?.props.changed).toBe(true);
+        const resetButton = elements.find(element => element.props.children === '撤销修改');
+        expect(resetButton).toBeDefined();
+
+        resetButton?.props.onClick?.();
+        render();
+
+        expect(fieldValue('OpenAI API 密钥')).toBe(REDACTED_SECRET_VALUE);
+        expect(elements.find(element => element.props.label === '保存服务凭据')?.props.changed).toBe(false);
+        expect(elements.find(element => element.props.children === '撤销修改')).toBeUndefined();
+    });
+
+    it('保留脱敏密钥仅修改 Base URL 保存时根据返回是否仍有已选模型展示准确提示', async () => {
+        frames.clear();
+        currentSnapshot = makeSnapshot('"rev-1"', {
+            openAiApiKey: REDACTED_SECRET_VALUE,
+            selectedModel: 'runtime-model',
+        });
+        render();
+
+        elements.find(element => element.props.label === '接口基准地址（Base URL）')
+            ?.props.onChange?.({target: {value: 'https://api.example.com/v1'}});
+        render();
+
+        hooks.update.mockResolvedValueOnce(makeSnapshot('"rev-2"', {
+            openAiApiKey: REDACTED_SECRET_VALUE,
+            openAiBaseUrl: 'https://api.example.com/v1',
+            selectedModel: 'runtime-model',
+        }));
+        elements.find(element => element.props.label === '保存服务凭据')?.props.onSave?.();
+        await Promise.resolve();
+        render();
+
+        const preservedModelNotice = elements.find(element => 'notice' in element.props)?.props.notice;
+        expect(preservedModelNotice?.message).toBe('配置已保存');
+
+        elements.find(element => element.props.label === 'OpenAI API 密钥')
+            ?.props.onChange?.({target: {value: 'sk-new-secret'}});
+        render();
+
+        hooks.update.mockResolvedValueOnce(makeSnapshot('"rev-3"', {
+            openAiApiKey: REDACTED_SECRET_VALUE,
+            openAiBaseUrl: 'https://api.example.com/v1',
+            selectedModel: '',
+        }));
+        elements.find(element => element.props.label === '保存服务凭据')?.props.onSave?.();
+        await Promise.resolve();
+        render();
+
+        const clearedModelNotice = elements.find(element => 'notice' in element.props)?.props.notice;
+        expect(clearedModelNotice?.message).toBe('服务凭据已保存，请选择模型。');
     });
 });

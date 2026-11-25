@@ -39,6 +39,11 @@ export interface AppSettings {
 
 export type SettingsPatch = Partial<Omit<AppSettings, 'ai'>> & { ai?: Partial<AISettings> | null };
 
+export const REDACTED_SECRET_VALUE = '__TGP_REDACTED__';
+
+export const isRedactedSecret = (value: string | null | undefined): boolean =>
+    value === REDACTED_SECRET_VALUE;
+
 export const DEFAULT_AI_SETTINGS: AISettings = {
     provider: 'GEMINI', geminiApiKey: '', openAiApiKey: '', openAiBaseUrl: '', openAiFastMode: false,
     openAiTranscriptionModel: 'gpt-transcribe', openAiReasoningEffort: 'none', selectedModel: '',

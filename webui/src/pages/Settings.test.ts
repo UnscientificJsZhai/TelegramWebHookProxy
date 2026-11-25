@@ -37,6 +37,19 @@ describe('MCP settings validation', () => {
         const headers = Object.fromEntries(['A', 'B', 'C', 'D'].map(name => [name, 'a'.repeat(4093)]));
         expect(validateMcpServers([safeServer({headers})])).toBe(false);
     });
+
+    it('仅允许已保存同名服务器复用脱敏请求头占位符，新建或改名时拒绝占位符', () => {
+        const redactedHeaders = {Authorization: '__TGP_REDACTED__'};
+        const savedNames = new Set(['main_server']);
+
+        expect(validateMcpServers([safeServer({headers: redactedHeaders})], savedNames)).toBe(true);
+        expect(validateMcpServers([safeServer({name: 'new_server', headers: redactedHeaders})], savedNames)).toBe(false);
+        expect(validateMcpServers([safeServer({
+            name: 'renamed_server',
+            headers: {},
+            _headerString: JSON.stringify(redactedHeaders),
+        })], savedNames)).toBe(false);
+    });
 });
 
 describe('proxy settings transitions', () => {

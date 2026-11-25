@@ -3,7 +3,9 @@ import {
     type AppSettings,
     buildAiPatch,
     DEFAULT_AI_SETTINGS,
+    isRedactedSecret,
     normalizeSettings,
+    REDACTED_SECRET_VALUE,
     shouldAcceptExternalAgentSnapshot,
 } from './settings';
 
@@ -78,6 +80,17 @@ describe('Agent 外部配置快照同步条件', () => {
         expect(shouldAcceptExternalAgentSnapshot({...cleanState, conflict: true})).toBe(false);
         expect(shouldAcceptExternalAgentSnapshot({...cleanState, mcpEditing: true})).toBe(false);
         expect(shouldAcceptExternalAgentSnapshot({...cleanState, skillEditing: true})).toBe(false);
+    });
+});
+
+describe('敏感凭据脱敏占位符判定', () => {
+    it('仅对精确匹配服务端脱敏占位符的字符串返回 true', () => {
+        expect(REDACTED_SECRET_VALUE).toBe('__TGP_REDACTED__');
+        expect(isRedactedSecret(REDACTED_SECRET_VALUE)).toBe(true);
+        expect(isRedactedSecret('')).toBe(false);
+        expect(isRedactedSecret('real-secret')).toBe(false);
+        expect(isRedactedSecret(null)).toBe(false);
+        expect(isRedactedSecret(undefined)).toBe(false);
     });
 });
 
