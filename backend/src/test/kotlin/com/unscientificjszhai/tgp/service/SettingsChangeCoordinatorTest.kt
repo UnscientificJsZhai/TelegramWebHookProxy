@@ -1117,6 +1117,30 @@ class SettingsChangeCoordinatorTest {
         assertEquals(sidecarContent, sidecarFile.readText())
     }
 
+    @Test
+    fun `explicitly replacing historical invalid proxy with null persists direct mode and clears recovery flag`() {
+        val configFile = File(tempDirectory, "settings-invalid-proxy-null.json")
+        configFile.writeText("""{"telegramToken":"100:test","chatId":"42","proxy":{"host":" ","port":8080,"type":"HTTP"}}""")
+        val coordinator = SettingsChangeCoordinator.forTesting(configFile, ModelSwitchBarrier())
+        assertTrue(coordinator.hasHistoricalInvalidProxy)
+        assertEquals(listOf("proxy"), coordinator.currentSettingsWithRecovery().second)
+
+        assertFailsWith<IllegalArgumentException> {
+            coordinator.updateSettings { it.copy(chatId = "43") }
+        }
+        assertTrue(coordinator.hasHistoricalInvalidProxy)
+
+        coordinator.updateSettings(replacesHistoricalInvalidProxy = true) {
+            it.copy(proxy = null)
+        }
+        assertFalse(coordinator.hasHistoricalInvalidProxy)
+        assertTrue(coordinator.currentSettingsWithRecovery().second.isEmpty())
+
+        val reloaded = SettingsChangeCoordinator.forTesting(configFile, ModelSwitchBarrier())
+        assertFalse(reloaded.hasHistoricalInvalidProxy)
+        assertNull(reloaded.settingsFlow.value.proxy)
+    }
+
     private fun rejectBakOperations(): AtomicJsonFileOperations =
         object : AtomicJsonFileOperations by DefaultAtomicJsonFileOperations {
             override fun readAtMost(path: Path, maxBytes: Int): ByteArray {

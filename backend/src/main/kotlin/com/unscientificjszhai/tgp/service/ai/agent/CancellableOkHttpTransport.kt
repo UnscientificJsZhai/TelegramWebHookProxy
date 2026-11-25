@@ -97,6 +97,7 @@ internal class CancellableOkHttpTransport(
         calls.forEach(Call::cancel)
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()
+        client.dispatcher.executorService.shutdown()
     }
 }
 

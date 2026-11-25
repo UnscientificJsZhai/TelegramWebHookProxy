@@ -269,4 +269,107 @@ class DelegatingAgentRecoveryIntegrationTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test
+    fun `skill approval drains in-flight turn before initializing replacement and settings switch waits for publication`() =
+        runBlocking {
+            val directory = Files.createTempDirectory("delegating-agent-skill-drain").toFile()
+            val server = MockWebServer()
+            val parentJob = SupervisorJob(coroutineContext[Job])
+            val scope = CoroutineScope(coroutineContext + parentJob)
+            var delegating: DelegatingAgentService? = null
+            val inFlightEntered = CompletableDeferred<Unit>()
+            val releaseInFlight = CompletableDeferred<Unit>()
+            val modelRequests = java.util.concurrent.atomic.AtomicInteger()
+            try {
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.url.encodedPath.endsWith("/models")) {
+                            modelRequests.incrementAndGet()
+                            return MockResponse.Builder()
+                                .code(200)
+                                .setHeader("Content-Type", "application/json")
+                                .body("""{"data":[{"id":"gpt-5.6-luna","object":"model","created":0,"owned_by":"test"}]}""")
+                                .build()
+                        }
+                        return chatCompletion()
+                    }
+                }
+                server.start()
+                val barrier = ModelSwitchBarrier()
+                val settingsChangeCoordinator =
+                    SettingsChangeCoordinator.forTesting(File(directory, "settings.json"), barrier)
+                val skillRepository = SkillRepository.forTesting(File(directory, "skills.json"))
+                settingsChangeCoordinator.replaceSettingsForTest(
+                    AppSettings(
+                        ai = AISettings(
+                            provider = AIProvider.OPENAI,
+                            openAiApiKey = "test-key",
+                            openAiBaseUrl = server.url("/v1").toString().trimEnd('/'),
+                            agentEnabled = true,
+                        ),
+                    ),
+                )
+                val factory = object : AgentComponent.Factory {
+                    override fun create(): AgentComponent = TestAgentComponent(
+                        scope,
+                        settingsChangeCoordinator,
+                        skillRepository,
+                    )
+                }
+                delegating = DelegatingAgentService(
+                    factory,
+                    settingsChangeCoordinator,
+                    skillRepository,
+                    barrier,
+                    scope,
+                )
+                val firstReady = withTimeout(5.seconds) {
+                    delegating.availability.first { it.state == AgentAvailabilityState.READY }
+                }
+                assertEquals(1, modelRequests.get())
+
+                val inFlight = async {
+                    delegating.withReadyService { readyService ->
+                        inFlightEntered.complete(Unit)
+                        releaseInFlight.await()
+                        readyService.sendMessage("in-flight before skill approval")
+                    }
+                }
+                withTimeout(5.seconds) { inFlightEntered.await() }
+
+                val draft = skillRepository.createPendingDraft("Skill description", "Skill instructions")
+                skillRepository.approveSkill(draft.id, draft.revision)
+                withTimeout(5.seconds) {
+                    delegating.availability.first {
+                        it.sequence > firstReady.sequence && it.state == AgentAvailabilityState.INITIALIZING
+                    }
+                }
+                // 在途请求尚未退出前，新候选不得提前创建并发起第二次模型发现。
+                assertEquals(1, modelRequests.get())
+
+                releaseInFlight.complete(Unit)
+                assertEquals("reply", withTimeout(5.seconds) { inFlight.await() })
+                withTimeout(5.seconds) {
+                    delegating.availability.first {
+                        it.sequence > firstReady.sequence && it.state == AgentAvailabilityState.READY
+                    }
+                }
+                assertEquals(2, modelRequests.get())
+
+                // 设置切换开启屏障后，等待屏障的并发请求在新候选完成发布后直接成功返回，不抛未就绪异常。
+                settingsChangeCoordinator.replaceSettingsForTest(
+                    settingsChangeCoordinator.settingsFlow.value.copy(
+                        ai = settingsChangeCoordinator.settingsFlow.value.ai!!.copy(globalContext = "updated prompt"),
+                    ),
+                )
+                assertEquals("reply", withTimeout(5.seconds) { delegating.sendMessage("after settings switch") })
+            } finally {
+                releaseInFlight.complete(Unit)
+                delegating?.close()?.join()
+                parentJob.cancelAndJoin()
+                server.close()
+                directory.deleteRecursively()
+            }
+        }
 }

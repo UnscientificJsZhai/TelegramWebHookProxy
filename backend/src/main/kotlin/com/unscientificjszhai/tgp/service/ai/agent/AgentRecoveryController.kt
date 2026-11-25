@@ -211,101 +211,104 @@ internal class AgentRecoveryController<T : Any, C : Any>(
 
     private suspend fun recover(request: Request<T>) {
         var firstAttemptPending = true
-        while (currentCoroutineContext().isActive && isCurrent(request)) {
-            var candidate: C? = null
-            var permitHeld = false
-            var published = false
-            try {
-                val initializationResult = try {
-                    cleanupPermits.acquire()
-                    permitHeld = true
-                    initializationMutex.withLock {
-                        ensureCurrent(request)
-                        if (firstAttemptPending) {
-                            prepareFirstAttempt(request.target)
+        fun completeFirstAttemptIfPending() {
+            if (firstAttemptPending) {
+                firstAttemptPending = false
+                request.firstAttempt.complete()
+            }
+        }
+        try {
+            while (currentCoroutineContext().isActive && isCurrent(request)) {
+                var candidate: C? = null
+                var permitHeld = false
+                var published = false
+                try {
+                    val initializationResult = try {
+                        cleanupPermits.acquire()
+                        permitHeld = true
+                        initializationMutex.withLock {
+                            ensureCurrent(request)
+                            if (firstAttemptPending) {
+                                prepareFirstAttempt(request.target)
+                            }
+                            ensureCurrent(request)
+                            val createdCandidate = createCandidate(request.target)
+                            candidate = createdCandidate
+                            initializeCandidate(createdCandidate)
                         }
-                        ensureCurrent(request)
-                        val createdCandidate = createCandidate(request.target)
-                        candidate = createdCandidate
-                        initializeCandidate(createdCandidate)
+                    } catch (e: TimeoutCancellationException) {
+                        if (!currentCoroutineContext().isActive) throw e
+                        AgentInitializationResult.Failed(AgentFailure.classify(e))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AgentInitializationResult.Failed(AgentFailure.classify(e))
                     }
-                } catch (e: TimeoutCancellationException) {
-                    if (!currentCoroutineContext().isActive) throw e
-                    AgentInitializationResult.Failed(AgentFailure.classify(e))
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    AgentInitializationResult.Failed(AgentFailure.classify(e))
-                } finally {
-                    if (firstAttemptPending) {
-                        firstAttemptPending = false
-                        request.firstAttempt.complete()
-                    }
-                }
 
-                when (initializationResult) {
-                    AgentInitializationResult.Ready -> {
-                        val readyCandidate = checkNotNull(candidate)
-                        if (isCurrent(request) && publishCandidate(request.target, readyCandidate)) {
-                            published = true
-                            candidate = null
-                            cleanupPermits.release()
-                            permitHeld = false
-                            val success = synchronized(lock) {
-                                if (!isCurrentLocked(request)) {
-                                    false
-                                } else {
-                                    val attempts = failureCount + 1
-                                    val failureDuration = failureStartedAtMillis
-                                        ?.let { (monotonicMillis() - it).coerceAtLeast(0) }
-                                        ?: 0
-                                    transitionLocked(
-                                        state = AgentAvailabilityState.READY,
-                                        request = request,
-                                        attempt = attempts,
-                                        recoveryDurationMillis = failureDuration,
-                                    )
-                                    resetFailuresLocked()
-                                    true
+                    when (initializationResult) {
+                        AgentInitializationResult.Ready -> {
+                            val readyCandidate = checkNotNull(candidate)
+                            if (isCurrent(request) && publishCandidate(request.target, readyCandidate)) {
+                                published = true
+                                candidate = null
+                                cleanupPermits.release()
+                                permitHeld = false
+                                synchronized(lock) {
+                                    if (isCurrentLocked(request)) {
+                                        val attempts = failureCount + 1
+                                        val failureDuration = failureStartedAtMillis
+                                            ?.let { (monotonicMillis() - it).coerceAtLeast(0) }
+                                            ?: 0
+                                        transitionLocked(
+                                            state = AgentAvailabilityState.READY,
+                                            request = request,
+                                            attempt = attempts,
+                                            recoveryDurationMillis = failureDuration,
+                                        )
+                                        resetFailuresLocked()
+                                    }
                                 }
                             }
-                            if (success) return
+                            completeFirstAttemptIfPending()
+                            return
                         }
-                        return
+
+                        is AgentInitializationResult.Failed -> {
+                            val failedCandidate = candidate
+                            candidate = null
+                            if (failedCandidate != null) {
+                                trackCandidateCleanup(failedCandidate) { cleanupPermits.release() }
+                                permitHeld = false
+                            } else if (permitHeld) {
+                                cleanupPermits.release()
+                                permitHeld = false
+                            }
+                            completeFirstAttemptIfPending()
+                            if (!recordFailureAndWait(request, initializationResult.failure)) return
+                        }
                     }
 
-                    is AgentInitializationResult.Failed -> {
-                        val failedCandidate = candidate
-                        candidate = null
-                        if (failedCandidate != null) {
-                            trackCandidateCleanup(failedCandidate) { cleanupPermits.release() }
-                            permitHeld = false
-                        } else if (permitHeld) {
-                            cleanupPermits.release()
-                            permitHeld = false
+                    // A retry timer completed and the same target still owns the state machine.
+                    synchronized(lock) {
+                        if (isCurrentLocked(request)) {
+                            transitionLocked(
+                                state = AgentAvailabilityState.INITIALIZING,
+                                request = request,
+                                attempt = failureCount + 1,
+                            )
                         }
-                        if (!recordFailureAndWait(request, initializationResult.failure)) return
                     }
-                }
-
-                // A retry timer completed and the same target still owns the state machine.
-                synchronized(lock) {
-                    if (isCurrentLocked(request)) {
-                        transitionLocked(
-                            state = AgentAvailabilityState.INITIALIZING,
-                            request = request,
-                            attempt = failureCount + 1,
-                        )
+                } finally {
+                    val abandonedCandidate = candidate
+                    if (!published && abandonedCandidate != null) {
+                        trackCandidateCleanup(abandonedCandidate) { cleanupPermits.release() }
+                        permitHeld = false
                     }
+                    if (permitHeld) cleanupPermits.release()
                 }
-            } finally {
-                val abandonedCandidate = candidate
-                if (!published && abandonedCandidate != null) {
-                    trackCandidateCleanup(abandonedCandidate) { cleanupPermits.release() }
-                    permitHeld = false
-                }
-                if (permitHeld) cleanupPermits.release()
             }
+        } finally {
+            completeFirstAttemptIfPending()
         }
     }
 

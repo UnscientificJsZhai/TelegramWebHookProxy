@@ -95,4 +95,30 @@ class AccessControlInboxTest {
             directory.deleteRecursively()
         }
     }
+
+    @Test
+    fun `repeated or empty receiveUpdates skips redundant disk commits`() {
+        val directory = createTempDirectory().toFile()
+        try {
+            var saveCount = 0
+            val repository = UpdatesRepository(
+                configFile = directory.resolve("updates.json"),
+                beforeSaveForTesting = { saveCount++ },
+            )
+            repository.saveLastUpdateId("100", 100)
+            assertEquals(1, saveCount)
+
+            val batch = listOf(Update(101, Message(101, Chat(42, "private"), "hello")))
+            repository.receiveUpdates("100", batch)
+            assertEquals(2, saveCount)
+
+            // 重复重放同一批未消费更新或空轮询结果不应再次写盘。
+            repository.receiveUpdates("100", batch)
+            repository.receiveUpdates("100", emptyList())
+            repository.receiveUpdates("100", listOf(Update(99)))
+            assertEquals(2, saveCount)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
 }

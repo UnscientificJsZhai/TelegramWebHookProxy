@@ -54,4 +54,35 @@ class TelegramFileDownloadTest {
                 directory.deleteRecursively()
             }
         }
+
+    @Test
+    fun `streaming download without Content-Length accepts exact limit and rejects limit plus one`() =
+        runBlocking<Unit> {
+            val directory = createTempDirectory("telegram-stream-download-test").toFile()
+            val job = SupervisorJob()
+            var payload = ByteArray(0)
+            val client = HttpClient(MockEngine {
+                respond(payload, HttpStatusCode.OK)
+            })
+            val settings =
+                SettingsChangeCoordinator.forTesting(directory.resolve("settings.json"), ModelSwitchBarrier())
+            val service = TelegramService(
+                CoroutineScope(job),
+                settings,
+                UpdatesRepository(directory.resolve("updates.json"))
+            ) { client }
+            try {
+                payload = ByteArray(20 * 1024 * 1024) { (it and 0xff).toByte() }
+                assertContentEquals(payload, service.downloadFileForToken("100:test", "exact.bin"))
+
+                payload = ByteArray(20 * 1024 * 1024 + 1)
+                assertFailsWith<TelegramPayloadTooLargeException> {
+                    service.downloadFileForToken("100:test", "too-large.bin")
+                }
+            } finally {
+                service.close()
+                job.cancelAndJoin()
+                directory.deleteRecursively()
+            }
+        }
 }

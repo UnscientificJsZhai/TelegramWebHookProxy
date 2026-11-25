@@ -18,7 +18,14 @@ import TuneOutlined from '@mui/icons-material/TuneOutlined';
 import {useSettings} from '../settingsContext';
 import {useModels} from '../useModels';
 import {resolveModelSelection} from '../modelSelection';
-import {type AISettings, type AppSettings, buildAiPatch, DEFAULT_AI_SETTINGS, utf8Length} from '../settings';
+import {
+    type AISettings,
+    type AppSettings,
+    buildAiPatch,
+    DEFAULT_AI_SETTINGS,
+    shouldAcceptExternalAgentSnapshot,
+    utf8Length,
+} from '../settings';
 import {isSettingsConflict, type VersionedSettings} from '../settingsClient';
 import PageHeader from '../components/PageHeader';
 import SectionCard from '../components/SectionCard';
@@ -57,6 +64,7 @@ function SaveButton({label, changed, onSave, disabled, saving, invalid = false}:
 function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
     const {update, reload, loading} = useSettings();
     const [saved, setSaved] = useState(initial);
+    const [observedInitial, setObservedInitial] = useState(initial);
     const [draft, setDraft] = useState(initial.settings.ai ?? DEFAULT_AI_SETTINGS);
     const [interval, setInterval] = useState(String(draft.autoCleanContextIntervalMinutes));
     const [saving, setSaving] = useState<string | null>(null);
@@ -91,6 +99,21 @@ function AgentSettings({initial}: { initial: VersionedSettings<AppSettings> }) {
         dirty: modelDirty
     } = resolveModelSelection(modelDraft, baseline.selectedModel, models.currentModel);
     const dirty = credentialsDirty || fastModeDirty || reasoningDirty || transcriptionDirty || policyDirty || modelDirty;
+    if (shouldAcceptExternalAgentSnapshot({
+        hasNewInitial: initial !== observedInitial,
+        dirty,
+        saving,
+        conflict,
+        mcpEditing,
+        skillEditing,
+    })) {
+        const nextAi = initial.settings.ai ?? DEFAULT_AI_SETTINGS;
+        setObservedInitial(initial);
+        setSaved(initial);
+        setDraft(nextAi);
+        setInterval(String(nextAi.autoCleanContextIntervalMinutes));
+        setModelDraft(null);
+    }
     const intervalValid = /^(0|[1-9]\d*)$/.test(interval) && Number(interval) <= 2147483647;
     const contextBytes = utf8Length(draft.globalContext);
     const keyBytes = utf8Length(draft.provider === 'GEMINI' ? draft.geminiApiKey : draft.openAiApiKey);

@@ -86,6 +86,7 @@ class MCPClientService internal constructor(
             // 的所有请求均不得自动跟随重定向，以免向重定向目标重放这些请求头。
             followRedirects = false
             engine {
+                proxy = java.net.Proxy.NO_PROXY
                 config {
                     addInterceptor(Interceptor { chain ->
                         val response = chain.proceed(chain.request())

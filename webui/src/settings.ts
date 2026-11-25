@@ -68,3 +68,22 @@ export const buildAiPatch = (saved: AISettings | null, patch: Partial<AISettings
 });
 
 export const utf8Length = (value: string): number => new TextEncoder().encode(value).length;
+
+export interface ExternalAgentSnapshotSyncState {
+    hasNewInitial: boolean;
+    dirty: boolean;
+    saving: string | null;
+    conflict: boolean;
+    mcpEditing: boolean;
+    skillEditing: boolean;
+}
+
+// 仅当页面存在新外部配置快照且无本地未保存改动、无保存中/冲突弹窗与子编辑器打开时同步草稿基线。
+export const shouldAcceptExternalAgentSnapshot = (state: ExternalAgentSnapshotSyncState): boolean =>
+    state.hasNewInitial &&
+    !state.dirty &&
+    state.saving === null &&
+    !state.conflict &&
+    !state.mcpEditing &&
+    !state.skillEditing;
+

@@ -873,6 +873,47 @@ class APIModuleTest {
         }
     }
 
+    @Test
+    fun `PATCH settings with explicit null proxy repairs historical invalid proxy while unrelated PATCH still rejects`() {
+        val temporaryDirectory = createTempDirectory("api-invalid-proxy-null").toFile()
+        try {
+            val file = temporaryDirectory.resolve("settings.json")
+            file.writeText(
+                """{"telegramToken":"100:test","chatId":"42","proxy":{"host":"","port":8080,"type":"HTTP"}}"""
+            )
+            val coordinator = SettingsChangeCoordinator.forTesting(file, ModelSwitchBarrier())
+            val telegram = mockk<TelegramService>(relaxed = true)
+
+            testApplication {
+                application { configureTestApi(coordinator, telegram) }
+
+                val initialGet = client.get("/api/settings")
+                assertEquals("proxy", initialGet.headers["X-Settings-Recovery"])
+                val etag = assertNotNull(initialGet.headers[HttpHeaders.ETag])
+
+                val unrelatedPatch = client.patch("/api/settings") {
+                    header(HttpHeaders.IfMatch, etag)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"chatId":"99"}""")
+                }
+                assertEquals(HttpStatusCode.BadRequest, unrelatedPatch.status)
+
+                val directPatch = client.patch("/api/settings") {
+                    header(HttpHeaders.IfMatch, etag)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"proxy":null}""")
+                }
+                assertEquals(HttpStatusCode.OK, directPatch.status)
+                assertFalse(coordinator.hasHistoricalInvalidProxy)
+
+                val afterGet = client.get("/api/settings")
+                assertNull(afterGet.headers["X-Settings-Recovery"])
+            }
+        } finally {
+            temporaryDirectory.deleteRecursively()
+        }
+    }
+
     /**
      * 验证历史非法 MCP 列表不能被无关聊天更新覆盖，只有请求中明确给出 `mcpServers` 的更新才能替换它。
      */
@@ -1594,6 +1635,20 @@ class APIModuleTest {
             assertEquals(original, completeSettingsJson.decodeFromString<AppSettings>(bodyAsText()))
         }
         assertEquals(original, repository.settingsFlow.value)
+    }
+
+    @Test
+    fun `chats endpoints scrub internal exception messages`() = withTestApi { _, telegram, _ ->
+        coEvery { telegram.getSavedChats() } throws IllegalStateException("/secret/path/updates.json leaked")
+        coEvery { telegram.deleteChat("42") } throws IllegalStateException("internal-token-12345")
+
+        val getResponse = client.get("/api/chats")
+        assertEquals(HttpStatusCode.InternalServerError, getResponse.status)
+        assertFalse(getResponse.bodyAsText().contains("updates.json"))
+
+        val deleteResponse = client.delete("/api/chats/42")
+        assertEquals(HttpStatusCode.InternalServerError, deleteResponse.status)
+        assertFalse(deleteResponse.bodyAsText().contains("internal-token-12345"))
     }
 
     private fun withTestApi(test: suspend ApplicationTestBuilder.(SettingsChangeCoordinator, TelegramService, File) -> Unit) {

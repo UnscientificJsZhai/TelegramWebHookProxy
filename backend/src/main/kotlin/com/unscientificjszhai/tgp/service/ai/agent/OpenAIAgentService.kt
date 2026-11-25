@@ -174,6 +174,8 @@ class OpenAIAgentService @Inject internal constructor(
             builder.proxy(Proxy(type, InetSocketAddress(proxySettings.host, proxySettings.port)))
             builder.configureHttpProxyBasicAuthentication(proxySettings)
             socksProxyAuthentication.configureClient(builder, authenticationLease)
+        } else {
+            builder.proxy(Proxy.NO_PROXY)
         }
         return builder.build()
     }

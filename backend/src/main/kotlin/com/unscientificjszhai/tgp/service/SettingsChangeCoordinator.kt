@@ -190,6 +190,7 @@ class SettingsChangeCoordinator @Inject constructor(
         replacesHistoricalInvalidHttpToolSettings: Boolean = false,
         expectedGeneration: Long? = null,
         replacesHistoricalInvalidAccessControl: Boolean = false,
+        replacesHistoricalInvalidProxy: Boolean = false,
         transform: (AppSettings) -> AppSettings,
     ): SettingsUpdateResult {
         val previousSettings = _settingsFlow.value
@@ -212,7 +213,7 @@ class SettingsChangeCoordinator @Inject constructor(
             throw HistoricalInvalidAccessControlException()
         }
         validateAccessControl(settings.accessControl)
-        if (hasHistoricalInvalidProxy && settings.proxy == null) {
+        if (hasHistoricalInvalidProxy && !replacesHistoricalInvalidProxy && settings.proxy == null) {
             throw IllegalArgumentException("历史代理设置不合法，必须显式提供合法代理后才能保存设置。")
         }
         if (hasHistoricalInvalidMcp && !replacesHistoricalInvalidMcpServers) {
@@ -229,6 +230,7 @@ class SettingsChangeCoordinator @Inject constructor(
         settings.ai?.httpToolSettings?.let(::validateHttpToolSettings)
         settings.ai?.mcpServers?.let(::validateMcpServerConfigs)
         settings.ai?.let { validateOpenAiBaseUrl(it.openAiBaseUrl) }
+        val resolvesHistoricalInvalidProxy = hasHistoricalInvalidProxy && replacesHistoricalInvalidProxy
         val resolvesHistoricalInvalidMcp = hasHistoricalInvalidMcp && replacesHistoricalInvalidMcpServers
         val resolvesHistoricalInvalidOpenAiBaseUrl =
             hasHistoricalInvalidOpenAiBaseUrl && replacesHistoricalInvalidOpenAiBaseUrl
@@ -237,6 +239,7 @@ class SettingsChangeCoordinator @Inject constructor(
         if (
             settings == previousSettings &&
             !(hasHistoricalInvalidAccessControl && replacesHistoricalInvalidAccessControl) &&
+            !resolvesHistoricalInvalidProxy &&
             !resolvesHistoricalInvalidMcp &&
             !resolvesHistoricalInvalidOpenAiBaseUrl &&
             !resolvesHistoricalInvalidHttpToolSettings
@@ -262,6 +265,9 @@ class SettingsChangeCoordinator @Inject constructor(
             if (replacesHistoricalInvalidAccessControl) hasHistoricalInvalidAccessControl = false
             // 显式以 fail-closed 后的同值配置修复历史磁盘配置时，只更新已成功落盘的保护状态；不发布虚假的
             // 设置版本或 Agent 生命周期切换。
+            if (resolvesHistoricalInvalidProxy) {
+                hasHistoricalInvalidProxy = false
+            }
             if (resolvesHistoricalInvalidMcp) {
                 hasHistoricalInvalidMcp = false
             }

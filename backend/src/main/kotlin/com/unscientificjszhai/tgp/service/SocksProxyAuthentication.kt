@@ -92,7 +92,7 @@ class SocksProxyAuthentication internal constructor(
 
                 override fun connectEnd(
                     call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?,
-                ) = clearContexts()
+                ) = clearCurrentThreadContext()
 
                 override fun connectFailed(
                     call: Call,
@@ -100,17 +100,26 @@ class SocksProxyAuthentication internal constructor(
                     proxy: Proxy,
                     protocol: Protocol?,
                     ioe: IOException,
-                ) = clearContexts()
+                ) = clearCurrentThreadContext()
 
-                override fun callEnd(call: Call) = clearContexts()
+                override fun callEnd(call: Call) = clearAllContexts()
 
-                override fun callFailed(call: Call, ioe: IOException) = clearContexts()
+                override fun callFailed(call: Call, ioe: IOException) = clearAllContexts()
 
-                private fun clearContexts() {
-                    val current = connectionContext.get()
-                    if (current != null && current in contexts) connectionContext.remove()
-                    contexts.forEach { it.lease = null }
-                    contexts.clear()
+                private fun clearCurrentThreadContext() {
+                    val current = connectionContext.get() ?: return
+                    if (contexts.remove(current)) {
+                        current.lease = null
+                        connectionContext.remove()
+                    }
+                }
+
+                private fun clearAllContexts() {
+                    clearCurrentThreadContext()
+                    while (true) {
+                        val context = contexts.poll() ?: break
+                        context.lease = null
+                    }
                 }
             }
         }

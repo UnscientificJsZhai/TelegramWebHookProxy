@@ -485,6 +485,59 @@ class SocksProxyAuthenticationTest {
         }
     }
 
+    @Test
+    fun `concurrent connection failure on same Call does not clear active sibling SOCKS context`() {
+        val retired = ProxySettings("old.example", 1080, ProxyType.SOCKS, "old-user", "old-pass")
+        val current = ProxySettings("new.example", 1080, ProxyType.SOCKS, "new-user", "new-pass")
+        installSocksProxyAuthentication { current }.use { auth ->
+            auth.retain(retired).use { lease ->
+                val builder = OkHttpClient.Builder()
+                auth.configureClient(builder, lease)
+                val client = builder.build()
+                val call = client.newCall(Request.Builder().url("https://example.com").build())
+                val listener = client.eventListenerFactory.create(call)
+                val socksProxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved("old.example", 1080))
+                val addrA = InetSocketAddress.createUnresolved("old.example", 1080)
+                val addrB = InetSocketAddress.createUnresolved("old.example", 1080)
+
+                val bStarted = CountDownLatch(1)
+                val aFailedDone = CountDownLatch(1)
+                val bResult = AtomicReference<PasswordAuthentication?>()
+                val executor = Executors.newFixedThreadPool(2)
+                try {
+                    val futureB = executor.submit {
+                        listener.connectStart(call, addrB, socksProxy)
+                        bStarted.countDown()
+                        assertTrue(aFailedDone.await(5, TimeUnit.SECONDS))
+                        bResult.set(challenge("old.example"))
+                        listener.connectEnd(call, addrB, socksProxy, Protocol.HTTP_1_1)
+                    }
+                    val futureA = executor.submit {
+                        assertTrue(bStarted.await(5, TimeUnit.SECONDS))
+                        listener.connectStart(call, addrA, socksProxy)
+                        listener.connectFailed(call, addrA, socksProxy, null, IOException("first route failed"))
+                        aFailedDone.countDown()
+                    }
+                    futureA.get(5, TimeUnit.SECONDS)
+                    futureB.get(5, TimeUnit.SECONDS)
+                    assertEquals("old-user", bResult.get()?.userName)
+                } finally {
+                    listener.callEnd(call)
+                    executor.shutdownNow()
+                    client.dispatcher.executorService.shutdown()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `CancellableOkHttpTransport close shuts down underlying OkHttp dispatcher executor`() {
+        val client = OkHttpClient.Builder().build()
+        val transport = com.unscientificjszhai.tgp.service.ai.agent.CancellableOkHttpTransport(client)
+        transport.close()
+        assertTrue(client.dispatcher.executorService.isShutdown)
+    }
+
     private fun challenge(host: String?, port: Int = 1080, protocol: String = "SOCKS5"): PasswordAuthentication? =
         Authenticator.requestPasswordAuthentication(host, null, port, protocol, "SOCKS authentication", null)
 

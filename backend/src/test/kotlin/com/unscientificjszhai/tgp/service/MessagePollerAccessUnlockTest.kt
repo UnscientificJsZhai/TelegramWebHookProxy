@@ -157,4 +157,49 @@ internal class MessagePollerAccessUnlockTest : MessagePollerFacadeTestSupport() 
             }
         }
     }
+
+    @Test
+    fun `idle control polling during in-flight AI turn does not rewrite updates storage`() = runBlocking {
+        var saveCount = 0
+        val updatesFile = tempDirectory.resolve("updates-no-churn.json")
+        val trackedUpdates = com.unscientificjszhai.tgp.repository.UpdatesRepository(
+            configFile = updatesFile,
+            beforeSaveForTesting = { saveCount++ },
+        )
+        val fixture = fixture(updatesOverride = trackedUpdates)
+        fixture.saveSettings(
+            AppSettings(telegramToken = "100:test", ai = AISettings(agentEnabled = true, agentChatId = "42"))
+        )
+        trackedUpdates.saveLastUpdateId("100", 100)
+        val turnStarted = CompletableDeferred<Unit>()
+        val releaseTurn = CompletableDeferred<Unit>()
+        val emptyControlPolls = AtomicInteger()
+
+        coEvery { fixture.telegram.getUpdatesForToken("100:test", 101, 30) } returns GetUpdatesResponse(
+            true,
+            listOf(Update(101, authorizedMessage(101, Chat(42, "private"), "long-running"))),
+        )
+        coEvery { fixture.telegram.getUpdatesForToken("100:test", 102, 0) } coAnswers {
+            emptyControlPolls.incrementAndGet()
+            GetUpdatesResponse(true, emptyList())
+        }
+        coEvery { fixture.agent.sendMessage("long-running") } coAnswers {
+            turnStarted.complete(Unit)
+            releaseTurn.await()
+            ""
+        }
+
+        fixture.poller.start()
+        try {
+            withTimeout(5.seconds) { turnStarted.await() }
+            eventually(5.seconds) { assertTrue(emptyControlPolls.get() >= 1) }
+            val savesAfterFirstControlPoll = saveCount
+            eventually(5.seconds) { assertTrue(emptyControlPolls.get() >= 2) }
+            assertEquals(savesAfterFirstControlPoll, saveCount)
+        } finally {
+            releaseTurn.complete(Unit)
+            fixture.poller.requestStop()
+            fixture.poller.awaitStopped()
+        }
+    }
 }

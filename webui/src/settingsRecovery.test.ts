@@ -41,4 +41,9 @@ describe('旧版配置修复', () => {
         expect(isValidRecoveryProxy({...socks, password: '中文'})).toBe(false);
         expect(isValidRecoveryProxy({...socks, username: 'u'.repeat(256)})).toBe(false);
     });
+
+    it('允许显式将损坏的代理修复为禁用代理（直连）', () => {
+        expect(isValidRecoveryProxy(null)).toBe(true);
+        expect(buildSettingsRecoveryPatch(['proxy'], null, '')).toEqual({proxy: null});
+    });
 });

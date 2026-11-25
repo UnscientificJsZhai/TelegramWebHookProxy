@@ -450,9 +450,13 @@ internal class PollingSessionSupervisor(
 
     private suspend fun receiveWhileWaiting(session: PollingSession) {
         runtime.ensureCurrent(session)
-        val received = runtime.writeForCurrent(session) {
-            updatesRepository.receiveUpdates(session.botId, session.lastReceivedBatch)
-        } ?: return
+        val received = if (session.lastReceivedBatch.isNotEmpty()) {
+            runtime.writeForCurrent(session) {
+                updatesRepository.receiveUpdates(session.botId, session.lastReceivedBatch)
+            } ?: return
+        } else {
+            updatesRepository.getData(session.botId)
+        }
         val cursor = maxOf(received.lastUpdateId, received.receivedThroughId ?: received.lastUpdateId)
         val response = telegramService.getUpdatesForToken(session.token, offset = Math.addExact(cursor, 1), timeout = 0)
         runtime.ensureCurrent(session)
@@ -460,6 +464,7 @@ internal class PollingSessionSupervisor(
             if (!handleApiFailure(session, response)) throw CancellationException("Polling session stopped.")
             return
         }
+        if (response.result.isEmpty()) return
         if (response.result.any { !isPersistableTelegramUpdateId(it.updateId) }) return
         runtime.writeForCurrent(session) { updatesRepository.receiveUpdates(session.botId, response.result) } ?: return
         response.result.forEach { consumeControlMessage(session, it) }

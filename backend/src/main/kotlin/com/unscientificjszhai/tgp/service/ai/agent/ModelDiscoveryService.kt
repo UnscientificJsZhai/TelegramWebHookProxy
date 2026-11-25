@@ -54,7 +54,8 @@ internal class ModelDiscoveryService(
             requests.withPermit {
                 socksProxyAuthentication.retain(settings.proxy).use { authenticationLease ->
                     val builder = OkHttpClient.Builder()
-                    settings.proxy?.let { proxy ->
+                    val proxy = settings.proxy
+                    if (proxy != null) {
                         builder.proxy(
                             Proxy(
                                 if (proxy.type == ProxyType.HTTP) Proxy.Type.HTTP else Proxy.Type.SOCKS,
@@ -63,6 +64,8 @@ internal class ModelDiscoveryService(
                         )
                         builder.configureHttpProxyBasicAuthentication(proxy)
                         socksProxyAuthentication.configureClient(builder, authenticationLease)
+                    } else {
+                        builder.proxy(Proxy.NO_PROXY)
                     }
                     val client = builder.build()
                     val transport = CancellableOkHttpTransport(client)

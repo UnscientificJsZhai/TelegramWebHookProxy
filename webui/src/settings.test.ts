@@ -1,5 +1,11 @@
 import {describe, expect, it} from 'vitest';
-import {type AppSettings, buildAiPatch, DEFAULT_AI_SETTINGS, normalizeSettings} from './settings';
+import {
+    type AppSettings,
+    buildAiPatch,
+    DEFAULT_AI_SETTINGS,
+    normalizeSettings,
+    shouldAcceptExternalAgentSnapshot,
+} from './settings';
 
 describe('分区配置保存', () => {
     it('首次创建 AI 配置时补齐默认值', () => {
@@ -53,3 +59,25 @@ describe('分区配置保存', () => {
         });
     });
 });
+
+describe('Agent 外部配置快照同步条件', () => {
+    const cleanState = {
+        hasNewInitial: true,
+        dirty: false,
+        saving: null,
+        conflict: false,
+        mcpEditing: false,
+        skillEditing: false,
+    };
+
+    it('仅在存在新快照且页面无未保存改动与子编辑态时允许同步', () => {
+        expect(shouldAcceptExternalAgentSnapshot(cleanState)).toBe(true);
+        expect(shouldAcceptExternalAgentSnapshot({...cleanState, hasNewInitial: false})).toBe(false);
+        expect(shouldAcceptExternalAgentSnapshot({...cleanState, dirty: true})).toBe(false);
+        expect(shouldAcceptExternalAgentSnapshot({...cleanState, saving: 'policy'})).toBe(false);
+        expect(shouldAcceptExternalAgentSnapshot({...cleanState, conflict: true})).toBe(false);
+        expect(shouldAcceptExternalAgentSnapshot({...cleanState, mcpEditing: true})).toBe(false);
+        expect(shouldAcceptExternalAgentSnapshot({...cleanState, skillEditing: true})).toBe(false);
+    });
+});
+

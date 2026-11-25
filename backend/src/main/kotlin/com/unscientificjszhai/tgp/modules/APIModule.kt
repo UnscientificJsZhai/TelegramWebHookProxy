@@ -86,6 +86,7 @@ fun Application.apiModule(
                             "enabled",
                             "rules"
                         ),
+                        replacesHistoricalInvalidProxy = "proxy" in patch,
                         replacesHistoricalInvalidMcpServers = patch.explicitlyReplacesHistoricalMcpServers(),
                         replacesHistoricalInvalidOpenAiBaseUrl = patch.explicitlyReplacesHistoricalOpenAiBaseUrl(),
                         replacesHistoricalInvalidHttpToolSettings = patch.explicitlyReplacesHistoricalHttpToolSettings(),
@@ -235,8 +236,10 @@ fun Application.apiModule(
                 try {
                     val chats = telegramService.getSavedChats()
                     call.respond(chats)
-                } catch (e: Exception) {
-                    call.respond(HttpStatusCode.InternalServerError, e.message ?: "An error occurred fetching chats")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, "获取聊天列表失败。")
                 }
             }
             delete("/chats/{id}") {
@@ -248,8 +251,10 @@ fun Application.apiModule(
                 try {
                     telegramService.deleteChat(id)
                     call.respond(HttpStatusCode.OK)
-                } catch (e: Exception) {
-                    call.respond(HttpStatusCode.InternalServerError, e.message ?: "An error occurred deleting chat")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, "删除聊天记录失败。")
                 }
             }
         }
@@ -467,6 +472,7 @@ private suspend fun ApplicationCall.handleFullSettingsUpdate(
         settingsChangeCoordinator = settingsChangeCoordinator,
         expectedRevision = expectedRevision,
         replacesHistoricalInvalidAccessControl = request.containsKey("accessControl"),
+        replacesHistoricalInvalidProxy = true,
         replacesHistoricalInvalidMcpServers = true,
         replacesHistoricalInvalidOpenAiBaseUrl = true,
         replacesHistoricalInvalidHttpToolSettings = true,
@@ -492,12 +498,14 @@ private suspend fun ApplicationCall.commitSettingsUpdate(
     replacesHistoricalInvalidOpenAiBaseUrl: Boolean = false,
     replacesHistoricalInvalidHttpToolSettings: Boolean = false,
     replacesHistoricalInvalidAccessControl: Boolean = false,
+    replacesHistoricalInvalidProxy: Boolean = false,
     transform: (AppSettings) -> AppSettings,
 ): SettingsUpdateResult? {
     val update = try {
         settingsChangeCoordinator.updateSettings(
             expectedRevision = expectedRevision,
             replacesHistoricalInvalidAccessControl = replacesHistoricalInvalidAccessControl,
+            replacesHistoricalInvalidProxy = replacesHistoricalInvalidProxy,
             replacesHistoricalInvalidMcpServers = replacesHistoricalInvalidMcpServers,
             replacesHistoricalInvalidOpenAiBaseUrl = replacesHistoricalInvalidOpenAiBaseUrl,
             replacesHistoricalInvalidHttpToolSettings = replacesHistoricalInvalidHttpToolSettings,

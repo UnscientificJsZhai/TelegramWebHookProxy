@@ -1,5 +1,5 @@
 import {useRef, useState} from 'react';
-import {Alert, Box, Button, MenuItem, Stack, TextField, Typography} from '@mui/material';
+import {Alert, Box, Button, FormControlLabel, MenuItem, Stack, Switch, TextField, Typography} from '@mui/material';
 import {type AppSettings, utf8Length} from '../settings';
 import {isSettingsConflict, type VersionedSettings} from '../settingsClient';
 import {useSettings} from '../settingsContext';
@@ -16,7 +16,7 @@ const EMPTY_PROXY: ProxySettings = {host: '', port: 8080, type: 'HTTP', username
 export default function SettingsRecovery({snapshot}: { snapshot: VersionedSettings<AppSettings> }) {
     const {update, reload, loading} = useSettings();
     const fields = snapshot.recoveryFields ?? [];
-    const [proxy, setProxy] = useState(snapshot.settings.proxy ?? EMPTY_PROXY);
+    const [proxy, setProxy] = useState<ProxySettings | null>(snapshot.settings.proxy);
     const [baseUrl, setBaseUrl] = useState(snapshot.settings.ai?.openAiBaseUrl ?? '');
     const [accessControl, setAccessControl] = useState(snapshot.settings.accessControl ?? {enabled: true, rules: []});
     const [confirm, setConfirm] = useState(false);
@@ -30,7 +30,7 @@ export default function SettingsRecovery({snapshot}: { snapshot: VersionedSettin
         ...(fields.includes('accessControl') ? ['将访问限制替换为下方完整设置。标记文件会保留，删除后使用这些规则。'] : []),
         ...(fields.includes('httpToolSettings') ? ['禁用 HTTP 工具并清空原有目标，超时与并发恢复默认值。'] : []),
         ...(fields.includes('mcpServers') ? ['清空原有 MCP 服务器列表，修复后可重新添加。'] : []),
-        ...(fields.includes('proxy') ? ['将代理替换为下方填写的配置。'] : []),
+        ...(fields.includes('proxy') ? [proxy ? '将代理替换为下方填写的配置。' : '禁用代理并改为直接连接。'] : []),
         ...(fields.includes('openAiBaseUrl') ? ['将 OpenAI 基础地址替换为下方填写的地址；留空使用官方地址。'] : []),
     ];
 
@@ -59,7 +59,7 @@ export default function SettingsRecovery({snapshot}: { snapshot: VersionedSettin
         try {
             const next = await reload();
             setAccessControl(next.settings.accessControl ?? {enabled: true, rules: []});
-            setProxy(next.settings.proxy ?? EMPTY_PROXY);
+            setProxy(next.settings.proxy);
             setBaseUrl(next.settings.ai?.openAiBaseUrl ?? '');
             setError(null);
         } catch {
@@ -77,21 +77,28 @@ export default function SettingsRecovery({snapshot}: { snapshot: VersionedSettin
         {fields.includes('accessControl') &&
             <AccessControlEditor value={accessControl} onChange={setAccessControl} disabled={busy}/>}
         {fields.includes('proxy') && <Stack spacing={2}>
-            <Typography>原代理配置无法使用，请填写有效代理。</Typography>
-            <TextField label="代理地址" value={proxy.host} disabled={busy} required
-                       onChange={event => setProxy({...proxy, host: event.target.value})}/>
-            <TextField label="代理端口" type="number" value={proxy.port} disabled={busy} required
-                       slotProps={{htmlInput: {min: 1, max: 65535}}}
-                       onChange={event => setProxy({...proxy, port: Number(event.target.value)})}/>
-            <TextField label="代理类型" select value={proxy.type} disabled={busy}
-                       onChange={event => setProxy(withProxyType(proxy, event.target.value === 'SOCKS' ? 'SOCKS' : 'HTTP'))}>
-                <MenuItem value="HTTP">HTTP</MenuItem><MenuItem value="SOCKS">SOCKS</MenuItem>
-            </TextField>
-            <TextField label="代理用户名" value={proxy.username ?? ''} disabled={busy}
-                       helperText={proxyAuthenticationHint(proxy.type)}
-                       onChange={event => setProxy({...proxy, username: event.target.value || null})}/>
-            <SecretField label="代理密码" value={proxy.password ?? ''} disabled={busy}
-                         onChange={event => setProxy({...proxy, password: event.target.value || null})}/>
+            <Typography>原代理配置无法使用，请选择直接连接或填写有效代理。</Typography>
+            <FormControlLabel
+                control={<Switch checked={proxy !== null} disabled={busy}
+                                 onChange={event => setProxy(event.target.checked ? EMPTY_PROXY : null)}/>}
+                label="使用代理服务器"
+            />
+            {proxy && <>
+                <TextField label="代理地址" value={proxy.host} disabled={busy} required
+                           onChange={event => setProxy({...proxy, host: event.target.value})}/>
+                <TextField label="代理端口" type="number" value={proxy.port} disabled={busy} required
+                           slotProps={{htmlInput: {min: 1, max: 65535}}}
+                           onChange={event => setProxy({...proxy, port: Number(event.target.value)})}/>
+                <TextField label="代理类型" select value={proxy.type} disabled={busy}
+                           onChange={event => setProxy(withProxyType(proxy, event.target.value === 'SOCKS' ? 'SOCKS' : 'HTTP'))}>
+                    <MenuItem value="HTTP">HTTP</MenuItem><MenuItem value="SOCKS">SOCKS</MenuItem>
+                </TextField>
+                <TextField label="代理用户名" value={proxy.username ?? ''} disabled={busy}
+                           helperText={proxyAuthenticationHint(proxy.type)}
+                           onChange={event => setProxy({...proxy, username: event.target.value || null})}/>
+                <SecretField label="代理密码" value={proxy.password ?? ''} disabled={busy}
+                             onChange={event => setProxy({...proxy, password: event.target.value || null})}/>
+            </>}
         </Stack>}
         {fields.includes('openAiBaseUrl') && <TextField label="OpenAI 基础地址" value={baseUrl} disabled={busy}
                                                         helperText="填写有效的兼容服务基础地址；留空使用官方地址。"

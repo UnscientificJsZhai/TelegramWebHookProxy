@@ -330,5 +330,28 @@ class AgentRecoveryControllerTest {
         }
     }
 
+    @Test
+    fun `onFirstAttemptFinished runs only after publishCandidate succeeds on first attempt`() = runBlocking {
+        var published = false
+        var publishedWhenCallbackRan = false
+        val callbackDone = CompletableDeferred<Unit>()
+        val controller = controller(
+            create = { Candidate(1) },
+            initialize = { AgentInitializationResult.Ready },
+            publish = {
+                published = true
+                true
+            },
+        )
+
+        controller.replaceTarget("target", AIProvider.OPENAI, 1, resetFailures = true) {
+            publishedWhenCallbackRan = published
+            callbackDone.complete(Unit)
+        }
+        withTimeout(5.seconds) { callbackDone.await() }
+        assertTrue(publishedWhenCallbackRan)
+        controller.close().join()
+    }
+
     private fun completedJob(): Job = CompletableDeferred(Unit).also { it.complete(Unit) }
 }

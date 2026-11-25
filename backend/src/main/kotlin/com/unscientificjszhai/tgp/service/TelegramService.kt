@@ -22,6 +22,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import org.slf4j.LoggerFactory
+import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Proxy
 import javax.inject.Inject
@@ -563,25 +564,35 @@ class TelegramPayloadTooLargeException : IllegalStateException("Telegram 响应�
 /** 文件已失效等永久下载拒绝，调用方应终止该语音更新。 */
 internal class TelegramFileDownloadRejectedException : IllegalStateException("Telegram 文件下载被永久拒绝。")
 
+private const val TELEGRAM_READ_CHUNK_BYTES = 8 * 1024
+private const val TELEGRAM_INITIAL_BUFFER_BYTES = 4 * 1024
+
 private suspend fun HttpResponse.readTelegramBytes(limit: Int): ByteArray {
     val channel = bodyAsChannel()
-    headers[HttpHeaders.ContentLength]?.toLongOrNull()?.let { declared ->
-        if (declared > limit) {
-            val exception = TelegramPayloadTooLargeException()
-            channel.cancel(exception)
-            throw exception
-        }
+    val declaredLength = headers[HttpHeaders.ContentLength]?.toLongOrNull()
+    if (declaredLength != null && declaredLength > limit) {
+        val exception = TelegramPayloadTooLargeException()
+        channel.cancel(exception)
+        throw exception
     }
-    val bytes = ByteArray(limit + 1)
+    val initialCapacity = when {
+        declaredLength != null && declaredLength >= 0L -> declaredLength.toInt().coerceAtMost(limit)
+        else -> minOf(TELEGRAM_INITIAL_BUFFER_BYTES, limit)
+    }
+    val output = ByteArrayOutputStream(initialCapacity)
+    val chunk = ByteArray(minOf(TELEGRAM_READ_CHUNK_BYTES, limit + 1))
     var total = 0
     try {
-        while (total < bytes.size) {
-            val count = channel.readAvailable(bytes, total, bytes.size - total)
+        while (true) {
+            val maxToRead = minOf(chunk.size, limit + 1 - total)
+            val count = channel.readAvailable(chunk, 0, maxToRead)
             if (count < 0) break
+            if (count == 0) continue
             total += count
+            if (total > limit) throw TelegramPayloadTooLargeException()
+            output.write(chunk, 0, count)
         }
-        if (total > limit) throw TelegramPayloadTooLargeException()
-        return bytes.copyOf(total)
+        return output.toByteArray()
     } catch (e: TelegramPayloadTooLargeException) {
         channel.cancel(e)
         throw e
@@ -599,12 +610,14 @@ private fun createDefaultClient(
         socketTimeoutMillis = 40000
     }
     engine {
-        proxySettingsToUse?.let { proxySettings ->
-            val proxyType = when (proxySettings.type) {
+        proxy = if (proxySettingsToUse != null) {
+            val proxyType = when (proxySettingsToUse.type) {
                 ProxyType.HTTP -> Proxy.Type.HTTP
                 ProxyType.SOCKS -> Proxy.Type.SOCKS
             }
-            proxy = Proxy(proxyType, InetSocketAddress(proxySettings.host, proxySettings.port))
+            Proxy(proxyType, InetSocketAddress(proxySettingsToUse.host, proxySettingsToUse.port))
+        } else {
+            Proxy.NO_PROXY
         }
         config {
             configureHttpProxyBasicAuthentication(proxySettingsToUse)

@@ -332,8 +332,16 @@ class UpdatesRepository private constructor(
     /** AI 等待期间耐久接收更新；只在落盘后才能推进上游 offset。 */
     @Synchronized
     internal fun receiveUpdates(botId: String, updates: List<Update>): UpdatesData = updateData(botId) { current ->
-        val pending = (current.receivedUpdates + updates.filter { it.updateId > current.lastUpdateId })
-            .distinctBy { it.updateId }.sortedBy { it.updateId }
+        val freshUpdates = updates.filter { it.updateId > current.lastUpdateId }
+        val nextThroughId = (listOfNotNull(current.receivedThroughId) + freshUpdates.map { it.updateId }).maxOrNull()
+        val pending = if (freshUpdates.isEmpty()) {
+            current.receivedUpdates
+        } else {
+            (current.receivedUpdates + freshUpdates).distinctBy { it.updateId }.sortedBy { it.updateId }
+        }
+        if (pending == current.receivedUpdates && nextThroughId == current.receivedThroughId) {
+            return@updateData current
+        }
         require(pending.size <= 1024) { "Telegram received update queue exceeds its bound." }
         require(
             ConfigJson.encodeToString(kotlinx.serialization.builtins.ListSerializer(Update.serializer()), pending)
@@ -345,7 +353,7 @@ class UpdatesRepository private constructor(
         }
         current.copy(
             receivedUpdates = pending,
-            receivedThroughId = (listOfNotNull(current.receivedThroughId) + updates.map { it.updateId }).maxOrNull(),
+            receivedThroughId = nextThroughId,
         )
     }
 
@@ -386,9 +394,16 @@ class UpdatesRepository private constructor(
         val base = normalizeState(state)
         val current = base.bots[botId] ?: UpdatesData()
         val updated = transform(current)
+        if (botId !in base.bots && updated == UpdatesData() && base == state) {
+            return UpdatesData()
+        }
         val candidate = base.copy(bots = base.bots + (botId to updated))
         val withRecency = reconcileChatRecency(base, candidate, botId, current, updated)
-        return saveState(withRecency).bots[botId] ?: UpdatesData()
+        val normalized = normalizeState(withRecency)
+        if (normalized == state) {
+            return normalized.bots[botId] ?: UpdatesData()
+        }
+        return saveState(normalized).bots[botId] ?: UpdatesData()
     }
 
     /**
