@@ -684,7 +684,13 @@ private fun AppSettings.mergeSettingsPatch(patch: JsonObject): AppSettings {
     val current = strictSettingsJson.encodeToJsonElement(this).jsonObject
     val merged = current.mergePatch(patch, APP_SETTINGS_NESTED_FIELDS)
     merged.validateCompleteAppSettings()
-    return strictSettingsJson.decodeFromJsonElement(merged)
+    return strictSettingsJson.decodeFromJsonElement<AppSettings>(merged).also { proposed ->
+        proposed.requireSafeInheritedConnectionCredentials(
+            current = this,
+            inheritsProxyPassword = (patch["proxy"] as? JsonObject)?.containsKey("password") != true,
+            inheritsOpenAiApiKey = (patch["ai"] as? JsonObject)?.containsKey("openAiApiKey") != true,
+        )
+    }
 }
 
 private val APP_SETTINGS_NESTED_FIELDS = setOf("proxy", "ai")

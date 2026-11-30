@@ -29,7 +29,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -686,8 +688,9 @@ class OpenAIAgentService @Inject internal constructor(
         currentTurnStart: Int?,
         maxEntries: Int = MAX_AGENT_HISTORY_ENTRIES,
         maxBytes: Int = MAX_AGENT_HISTORY_BYTES,
+        historyBytes: (List<ChatCompletionMessageParam>) -> Int = ::openAiHistoryBytes,
     ) {
-        while (candidate.size > maxEntries || openAiHistoryBytes(candidate) > maxBytes) {
+        while (candidate.size > maxEntries || historyBytes(candidate) > maxBytes) {
             val protectedTurnStart = currentTurnStart?.let { currentOpenAiTurnStart(candidate) }
             val firstHistoricalTurn = candidate.indexOfFirst(ChatCompletionMessageParam::isUser)
             if (firstHistoricalTurn < 0 ||
@@ -741,12 +744,22 @@ class OpenAIAgentService @Inject internal constructor(
         functionRouteSnapshot: LocalFunctionRouteSnapshot,
         toolCallRounds: Int = 0,
         toolCallsExecuted: Int = 0,
+        responsesTurn: OpenAIResponsesTurn? = null,
     ): String {
         val tools = functionRouteSnapshot.providedOpenAIFunctions().map { func ->
             ChatCompletionTool.ofFunction(
                 ChatCompletionFunctionTool.builder()
                     .function(func)
                     .build()
+            )
+        }
+
+        val activeResponsesTurn = responsesTurn ?: if (
+            transport != null && tools.isNotEmpty() && requiresOpenAIResponses(rawBaseUrl, modelName, reasoningEffort)
+        ) OpenAIResponsesTurn() else null
+        if (activeResponsesTurn != null) {
+            normalizeOpenAiCandidate(
+                tentativeHistory, currentOpenAiTurnStart(tentativeHistory), historyBytes = activeResponsesTurn::inputBytes,
             )
         }
 
@@ -758,22 +771,27 @@ class OpenAIAgentService @Inject internal constructor(
             modelName = modelName,
         )
 
-        val response = when (transport) {
-            null -> {
-                val currentClient = client ?: throw IllegalStateException("OpenAI client is not initialized.")
-                withContext(Dispatchers.IO) {
-                    currentClient.chat().completions().create(params)
+        val responsesReply = activeResponsesTurn?.let { executeRawOpenAIResponses(checkNotNull(transport), params, it) }
+        val (message, finishReason) = if (responsesReply != null) {
+            responsesReply.message to responsesReply.finishReason
+        } else {
+            val response = when (transport) {
+                null -> {
+                    val currentClient = client ?: throw IllegalStateException("OpenAI client is not initialized.")
+                    withContext(Dispatchers.IO) {
+                        currentClient.chat().completions().create(params)
+                    }
                 }
-            }
 
-            else -> executeRawOpenAIChat(transport, params)
+                else -> executeRawOpenAIChat(transport, params)
+            }
+            val choice = response.choices().firstOrNull()
+                ?: throw AgentTurnFailedException("OpenAI 响应未包含 assistant 消息。")
+            choice.message() to choice.finishReason()
         }
-        val choice = response.choices().firstOrNull()
-            ?: throw AgentTurnFailedException("OpenAI 响应未包含 assistant 消息。")
-        val message = choice.message()
         val toolCalls = message.toolCalls()
 
-        return when (choice.finishReason()) {
+        return when (finishReason) {
             ChatCompletion.Choice.FinishReason.STOP -> {
                 if (toolCalls.getOrNull()?.isNotEmpty() == true) {
                     throw AgentTurnFailedException("OpenAI 最终响应不应包含工具调用。")
@@ -787,7 +805,9 @@ class OpenAIAgentService @Inject internal constructor(
                 ensureToolCallRoundIsAllowed(toolCallRounds)
                 val validatedToolCalls = validateToolCalls(toolCalls)
                 ensureToolCallCountIsAllowed(validatedToolCalls.size, toolCallsExecuted)
-                tentativeHistory.add(ChatCompletionMessageParam.ofAssistant(message.toParam()))
+                val assistant = ChatCompletionMessageParam.ofAssistant(message.toParam())
+                tentativeHistory.add(assistant)
+                if (responsesReply != null) activeResponsesTurn.rememberOutput(assistant, responsesReply)
                 normalizeOpenAiCandidate(tentativeHistory, currentOpenAiTurnStart(tentativeHistory))
                 for ((toolCall, toolCallId) in validatedToolCalls) {
                     val result = executeToolCall(toolCall, functionRouteSnapshot)
@@ -805,6 +825,7 @@ class OpenAIAgentService @Inject internal constructor(
                     functionRouteSnapshot = functionRouteSnapshot,
                     toolCallRounds = toolCallRounds + 1,
                     toolCallsExecuted = toolCallsExecuted + validatedToolCalls.size,
+                    responsesTurn = activeResponsesTurn,
                 )
             }
 
@@ -1009,6 +1030,26 @@ class OpenAIAgentService @Inject internal constructor(
         return mapper.readValue(response.body, ChatCompletion::class.java)
     }
 
+    private suspend fun executeRawOpenAIResponses(
+        transport: CancellableOkHttpTransport,
+        params: ChatCompletionCreateParams,
+        turn: OpenAIResponsesTurn,
+    ): OpenAIResponsesReply {
+        val encoded = turn.requestBody(params).toRequestBody("application/json; charset=utf-8".toMediaType())
+        val requestBody = object : RequestBody() {
+            override fun contentType() = encoded.contentType()
+            override fun contentLength() = encoded.contentLength()
+            override fun writeTo(sink: BufferedSink) = encoded.writeTo(sink)
+            override fun isOneShot() = true
+        }
+        val request = rawOpenAIRequestBuilder("responses").post(requestBody).build()
+        val response = transport.execute(request)
+        requireOpenAISuccess(response, "responses")
+        return parseOpenAIResponsesReply(response.body).also { reply ->
+            logger.debug("OpenAI Responses completed; httpStatus={} servedTier={}", response.statusCode, reply.serviceTier)
+        }
+    }
+
     private suspend fun listRawOpenAIModels(transport: CancellableOkHttpTransport): List<Model> =
         fetchOpenAIModels(transport, rawOpenAIRequestBuilder("models").get().build())
 
@@ -1032,8 +1073,9 @@ class OpenAIAgentService @Inject internal constructor(
     }
 
     /** 将非 2xx OpenAI 结果转换为不保存正文或请求信息的公共上游异常。 */
-    private fun requireOpenAISuccess(response: HttpResult) {
+    private fun requireOpenAISuccess(response: HttpResult, operation: String = "chat/completions") {
         if (response.statusCode !in 200..299) {
+            logger.warn("OpenAI {} rejected by upstream; httpStatus={}", operation, response.statusCode)
             throw AgentUpstreamHttpException.fromResponse(response.statusCode, response.headers)
         }
     }

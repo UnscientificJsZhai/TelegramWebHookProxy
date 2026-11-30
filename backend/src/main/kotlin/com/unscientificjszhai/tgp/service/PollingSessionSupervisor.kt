@@ -1200,8 +1200,7 @@ internal class PollingSessionSupervisor(
 
     /** 摘除并取消当前会话；调用方已经先关闭全局准入。 */
     private fun detachAndCancelCurrentSession() {
-        val session =
-            runtime.withSessionLock { runtime.currentSession.also { runtime.currentSession = null } } ?: return
+        val session = runtime.detachCurrentSessionForShutdown() ?: return
         session.updateChannel.close()
         session.consumerResumeWaiter?.cancel()
         session.outboxSignal.close()

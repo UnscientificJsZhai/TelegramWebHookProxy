@@ -35,6 +35,23 @@ internal fun AppSettings.resolveRedactedSecrets(current: AppSettings): AppSettin
     ai = ai?.resolveSecrets(current.ai),
 )
 
+/** PATCH 省略凭据时沿用保存值，此时同样检查连接目标。 */
+internal fun AppSettings.requireSafeInheritedConnectionCredentials(
+    current: AppSettings,
+    inheritsProxyPassword: Boolean,
+    inheritsOpenAiApiKey: Boolean,
+) {
+    if (inheritsProxyPassword && proxy != null && !proxy.password.isNullOrEmpty()) {
+        proxy.requireSameProxyCredentialTarget(current.proxy)
+    }
+    // 历史非法地址原样保留时，由设置协调器的恢复流程处理。
+    if (inheritsOpenAiApiKey && ai != null && current.ai != null &&
+        ai.openAiApiKey.isNotEmpty() && ai.openAiBaseUrl != current.ai.openAiBaseUrl
+    ) {
+        requireSameOpenAiCredentialTarget(ai.openAiBaseUrl, current.ai.openAiBaseUrl)
+    }
+}
+
 private fun String.redactNonEmptySecret(): String =
     if (isNotEmpty()) REDACTED_SECRET_VALUE else ""
 
@@ -52,9 +69,7 @@ private fun AISettings.redactSecrets(): AISettings = copy(
 
 private fun ProxySettings.resolveSecrets(current: ProxySettings?): ProxySettings =
     if (password == REDACTED_SECRET_VALUE) {
-        if (!sameProxyCredentialTarget(current)) {
-            throw IllegalArgumentException("更换代理地址、协议、端口或用户名时不能复用已保存代理密码，请重新输入或清除凭据。")
-        }
+        requireSameProxyCredentialTarget(current)
         val savedPassword = current?.password?.takeIf(String::isNotEmpty)
             ?: throw IllegalArgumentException("未保存代理密码时不能提交脱敏占位符。")
         copy(password = savedPassword)
@@ -74,11 +89,7 @@ private fun resolveOpenAiApiKey(incoming: String, incomingBaseUrl: String, curre
     }
     val savedKey = current?.openAiApiKey?.takeIf(String::isNotEmpty)
         ?: throw IllegalArgumentException("未保存OpenAI API 密钥时不能提交脱敏占位符。")
-    val savedOrigin = openAiOrigin(current.openAiBaseUrl)
-    val incomingOrigin = openAiOrigin(incomingBaseUrl)
-    if (savedOrigin == null || incomingOrigin != savedOrigin) {
-        throw IllegalArgumentException("更换 OpenAI 连接目标时不能复用已保存密钥，请重新输入或清除凭据。")
-    }
+    requireSameOpenAiCredentialTarget(incomingBaseUrl, current.openAiBaseUrl)
     return savedKey
 }
 
@@ -107,12 +118,19 @@ private fun MCPServerConfig.resolveSecrets(currentServers: List<MCPServerConfig>
     return copy(headers = resolvedHeaders)
 }
 
-private fun ProxySettings.sameProxyCredentialTarget(other: ProxySettings?): Boolean =
-    other != null &&
-        type == other.type &&
-        host.trim().equals(other.host.trim(), ignoreCase = true) &&
-        port == other.port &&
-        username == other.username
+private fun ProxySettings.requireSameProxyCredentialTarget(other: ProxySettings?) {
+    require(
+        other != null && type == other.type && host.trim().equals(other.host.trim(), ignoreCase = true) &&
+            port == other.port && username == other.username,
+    ) { "更换代理地址、协议、端口或用户名时不能复用已保存代理密码，请重新输入或清除凭据。" }
+}
+
+private fun requireSameOpenAiCredentialTarget(incomingBaseUrl: String, savedBaseUrl: String) {
+    val savedOrigin = openAiOrigin(savedBaseUrl)
+    require(savedOrigin != null && savedOrigin == openAiOrigin(incomingBaseUrl)) {
+        "更换 OpenAI 连接目标时不能复用已保存密钥，请重新输入或清除凭据。"
+    }
+}
 
 private fun openAiOrigin(baseUrl: String): ConnectionOrigin? =
     if (baseUrl.isEmpty()) DEFAULT_OPENAI_ORIGIN else parseHttpOrigin(baseUrl)

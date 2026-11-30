@@ -39,7 +39,6 @@ data class TelegramApiResponse(
     val body: String,
 )
 
-@Singleton
 /**
  * 封装 Telegram Bot API 的 HTTP 调用，并根据当前代理设置维护客户端。
  *
@@ -49,6 +48,7 @@ data class TelegramApiResponse(
  * 可以完成，最后一个请求结束后客户端只会关闭一次。历史配置中的非法代理只会为 Telegram 禁用代理，
  * 不会影响持久化设置或其他服务。
  */
+@Singleton
 class TelegramService private constructor(
     parentScope: CoroutineScope,
     private val settingsChangeCoordinator: SettingsChangeCoordinator,

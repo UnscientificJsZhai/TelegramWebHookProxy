@@ -11,6 +11,7 @@ import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.util.AttributeKey
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
@@ -83,6 +84,8 @@ internal fun Application.installAccessControl(coordinator: SettingsChangeCoordin
                     call.respond(HttpStatusCode.PreconditionFailed, mapOf("error" to "设置已变更，请重新读取。"))
                 } catch (_: AccessLossConfirmationRequired) {
                     call.respondAccessLossConfirmation()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
                     call.respond(HttpStatusCode.ServiceUnavailable, mapOf("error" to "无法删除访问限制覆盖文件。"))
                 }

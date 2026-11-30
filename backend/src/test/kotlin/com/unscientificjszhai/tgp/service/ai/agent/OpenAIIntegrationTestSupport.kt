@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import okhttp3.OkHttpClient
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -38,6 +39,7 @@ internal fun withReadyOpenAiAgent(
     fastMode: Boolean = false,
     model: String = "gateway-chat-alias",
     reasoningEffort: String = "none",
+    mockOfficialEndpoint: Boolean = false,
     test: suspend SkillRepository.(MockWebServer, SettingsChangeCoordinator, DelegatingAgentService) -> Unit,
 ) = runBlocking {
     val directory = Files.createTempDirectory("delegating-agent-retain-history").toFile()
@@ -77,6 +79,20 @@ internal fun withReadyOpenAiAgent(
         delegating = service
         withTimeout(5.seconds) { service.availability.first { it.state == AgentAvailabilityState.READY } }
         assertEquals("/v1/models", assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).target)
+        if (mockOfficialEndpoint) {
+            val candidate = components.single().openAIAgentService
+            val baseUrlField = OpenAIAgentService::class.java.getDeclaredField("rawBaseUrl").apply { isAccessible = true }
+            val transportField = OpenAIAgentService::class.java.getDeclaredField("rawTransport").apply { isAccessible = true }
+            val redirectedClient = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                check(request.url.host == "api.openai.com")
+                chain.proceed(request.newBuilder().url(server.url(request.url.encodedPath)).build())
+            }.build()
+            val oldTransport = transportField.get(candidate) as CancellableOkHttpTransport
+            baseUrlField.set(candidate, "https://api.openai.com/v1")
+            transportField.set(candidate, CancellableOkHttpTransport(redirectedClient))
+            oldTransport.close()
+        }
         withTimeout(10.seconds) { skills.test(server, settings, service) }
         assertFalse(barrier.isSwitching)
         assertEquals(1, components.size)

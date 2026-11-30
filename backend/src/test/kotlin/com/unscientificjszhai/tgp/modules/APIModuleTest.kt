@@ -1012,6 +1012,40 @@ class APIModuleTest {
         }
     }
 
+    @Test
+    fun `repairing an unparseable historical OpenAI origin requires explicit credentials`() {
+        val temporaryDirectory = createTempDirectory("api-invalid-openai-origin").toFile()
+        try {
+            val configFile = temporaryDirectory.resolve("settings.json")
+            val saved = """{"ai":{"provider":"OPENAI","openAiApiKey":"fixture-key","openAiBaseUrl":"unparseable"}}"""
+            configFile.writeText(saved)
+            val repository = SettingsChangeCoordinator.forTesting(configFile, ModelSwitchBarrier())
+
+            testApplication {
+                application { configureTestApi(repository, mockk<TelegramService>(relaxed = true)) }
+                val revision = currentSettingsETag()
+                suspend fun patchSettings(body: String) = client.patch("/api/settings") {
+                    header(HttpHeaders.IfMatch, revision)
+                    contentType(ContentType.Application.Json)
+                    setBody(body)
+                }
+
+                assertEquals(HttpStatusCode.Conflict, patchSettings("""{"chatId":"unrelated-change"}""").status)
+                assertEquals(HttpStatusCode.BadRequest, patchSettings("""{"ai":{"openAiBaseUrl":""}}""").status)
+                assertTrue(repository.hasHistoricalInvalidOpenAiBaseUrl)
+                assertEquals(saved, configFile.readText())
+                assertEquals(revision, currentSettingsETag())
+
+                assertEquals(HttpStatusCode.OK, patchSettings("""{"ai":{"openAiBaseUrl":"","openAiApiKey":""}}""").status)
+                assertFalse(repository.hasHistoricalInvalidOpenAiBaseUrl)
+                assertEquals("", repository.settingsFlow.value.ai?.openAiBaseUrl)
+                assertEquals("", repository.settingsFlow.value.ai?.openAiApiKey)
+            }
+        } finally {
+            temporaryDirectory.deleteRecursively()
+        }
+    }
+
     /**
      * 验证历史非法 HTTP 工具配置只能由原始 PATCH 中直接提供的嵌套设置或 `ai:null` 替换。
      */
@@ -1743,6 +1777,21 @@ class APIModuleTest {
             assertTrue(diskContent.contains("real-openai-key"))
             assertTrue(diskContent.contains("Bearer real-mcp-secret"))
             assertFalse(diskContent.contains(REDACTED_SECRET_VALUE))
+
+            val sameOriginPatch = client.patch("/api/settings") {
+                header(HttpHeaders.IfMatch, currentSettingsETag())
+                contentType(ContentType.Application.Json)
+                setBody("""{"proxy":{"host":"proxy.example.com"},"ai":{"openAiBaseUrl":"https://gateway.example.com:443/v3"}}""")
+            }
+            assertEquals(HttpStatusCode.OK, sameOriginPatch.status)
+            assertWireBodyContainsNoSecrets(sameOriginPatch.bodyAsText())
+            assertEquals(
+                afterPatch.copy(
+                    proxy = afterPatch.proxy!!.copy(host = "proxy.example.com"),
+                    ai = afterPatch.ai!!.copy(openAiBaseUrl = "https://gateway.example.com:443/v3"),
+                ),
+                repository.settingsFlow.value,
+            )
         }
 
     @Test
@@ -1798,7 +1847,7 @@ class APIModuleTest {
         }
 
     @Test
-    fun `settings API rejects redacted placeholder when credential target changes`() =
+    fun `settings API rejects inherited and redacted secrets when credential target changes`() =
         withTestApi { repository, _, configFile ->
             val initial = AppSettings(
                 telegramToken = "100:real-bot-token",
@@ -1821,10 +1870,17 @@ class APIModuleTest {
             val revision = currentSettingsETag()
 
             val crossTargetPatches = listOf(
-                // 更换代理主机、端口、协议或用户名时均不可复用旧密码
+                // 省略凭据或回传占位符都只能在原目标上沿用凭据。
+                """{"proxy":{"host":"different-proxy.example.com"}}""",
+                """{"proxy":{"port":8081}}""",
+                """{"proxy":{"type":"SOCKS"}}""",
+                """{"proxy":{"username":"bob"}}""",
+                """{"ai":{"openAiBaseUrl":"https://different-gateway.example.com/v1"}}""",
+                """{"ai":{"openAiBaseUrl":"http://api.openai.com/v1"}}""",
+                """{"ai":{"openAiBaseUrl":"https://api.openai.com:8443/v1"}}""",
                 """{"proxy":{"host":"evil-proxy.example.com","password":"$REDACTED_SECRET_VALUE"}}""",
                 """{"proxy":{"port":8081,"password":"$REDACTED_SECRET_VALUE"}}""",
-                """{"proxy":{"type":"SOCKS5","password":"$REDACTED_SECRET_VALUE"}}""",
+                """{"proxy":{"type":"SOCKS","password":"$REDACTED_SECRET_VALUE"}}""",
                 """{"proxy":{"username":"bob","password":"$REDACTED_SECRET_VALUE"}}""",
                 // 更换 OpenAI 目标域名、端口或协议时均不可复用旧密钥
                 """{"ai":{"openAiBaseUrl":"https://evil.example.com/v1","openAiApiKey":"$REDACTED_SECRET_VALUE"}}""",
@@ -1842,8 +1898,17 @@ class APIModuleTest {
                     setBody(patch)
                 }
                 assertEquals(HttpStatusCode.BadRequest, response.status, patch)
+                assertFalse(response.bodyAsText().contains("real-"), patch)
             }
             assertEquals(initial, repository.settingsFlow.value)
+            assertEquals(originalDiskContent, configFile.readText())
+            assertEquals(revision, currentSettingsETag())
+
+            client.patch("/api/settings") {
+                header(HttpHeaders.IfMatch, "\"${"0".repeat(64)}\"")
+                contentType(ContentType.Application.Json)
+                setBody(crossTargetPatches.first())
+            }.apply { assertEquals(HttpStatusCode.PreconditionFailed, status) }
             assertEquals(originalDiskContent, configFile.readText())
 
             // 显式提供新凭据（或清空凭据）后，跨目标变更是允许的
@@ -1896,8 +1961,8 @@ class APIModuleTest {
                     """
                     {
                       "telegramToken":"",
-                      "proxy":{"username":null,"password":null},
-                      "ai":{"openAiApiKey":""}
+                      "proxy":{"host":"different-proxy.example.com","username":null,"password":null},
+                      "ai":{"openAiBaseUrl":"https://different-gateway.example.com/v1","openAiApiKey":""}
                     }
                     """.trimIndent(),
                 )
@@ -1911,9 +1976,19 @@ class APIModuleTest {
 
             val cleared = repository.settingsFlow.value
             assertEquals("", cleared.telegramToken)
+            assertEquals("different-proxy.example.com", cleared.proxy?.host)
             assertEquals(null, cleared.proxy?.password)
+            assertEquals("https://different-gateway.example.com/v1", cleared.ai?.openAiBaseUrl)
             assertEquals("", cleared.ai?.openAiApiKey)
             assertEquals("", cleared.ai?.selectedModel)
+
+            client.patch("/api/settings") {
+                header(HttpHeaders.IfMatch, assertNotNull(response.headers[HttpHeaders.ETag]))
+                contentType(ContentType.Application.Json)
+                setBody("""{"proxy":{"port":8081},"ai":{"openAiBaseUrl":""}}""")
+            }.apply { assertEquals(HttpStatusCode.OK, status) }
+            assertEquals(8081, repository.settingsFlow.value.proxy?.port)
+            assertEquals("", repository.settingsFlow.value.ai?.openAiBaseUrl)
         }
 
     @Test

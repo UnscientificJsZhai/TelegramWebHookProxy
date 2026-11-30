@@ -222,6 +222,19 @@ internal class MessagePollingRuntime(
     /** 当前已安装的 token 会话；没有活动会话时为 `null`。 */
     var currentSession: PollingSession? = null
 
+    private var shutdownSession: PollingSession? = null
+
+    /** 关闭时摘除活动会话，保留其身份直到最后一个在途任务退出。 */
+    fun detachCurrentSessionForShutdown(): PollingSession? = sessionLock.withLock {
+        currentSession?.also { session ->
+            currentSession = null
+            shutdownSession = session
+            scopeJob.invokeOnCompletion {
+                sessionLock.withLock { shutdownSession = null }
+            }
+        }
+    }
+
     /**
      * 在唯一会话锁内执行同步操作。
      *
@@ -268,6 +281,15 @@ internal class MessagePollingRuntime(
                     save()
                     true
                 }
+            }
+        }
+
+    /** Telegram 明确接受片段后，即使停机已摘除会话，也允许以投递前的快照条件确认。 */
+    fun acknowledgeOutboxDelivery(session: PollingSession, advance: () -> Boolean): Boolean =
+        settingsChangeCoordinator.withTelegramTokenLifecycleLock {
+            sessionLock.withLock {
+                (currentSession === session || shutdownSession === session) &&
+                    isTokenGenerationCurrent(session) && advance()
             }
         }
 

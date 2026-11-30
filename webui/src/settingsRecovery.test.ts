@@ -26,6 +26,16 @@ describe('旧版配置修复', () => {
         expect(buildSettingsRecoveryPatch([], proxy, '')).toEqual({});
     });
 
+    it('修复 OpenAI 地址时可在同一次请求中显式清空或替换密钥', () => {
+        const baseUrl = 'https://gateway.example.com/v1';
+        expect(buildSettingsRecoveryPatch(['openAiBaseUrl'], proxy, baseUrl, undefined, '')).toEqual({
+            ai: {openAiBaseUrl: baseUrl, openAiApiKey: ''},
+        });
+        expect(buildSettingsRecoveryPatch(['openAiBaseUrl'], proxy, baseUrl, undefined, 'fixture-key')).toEqual({
+            ai: {openAiBaseUrl: baseUrl, openAiApiKey: 'fixture-key'},
+        });
+    });
+
     it('代理修复必须提供合法地址、端口和配对认证', () => {
         expect(isValidRecoveryProxy(proxy)).toBe(true);
         expect(isValidRecoveryProxy({...proxy, host: ' '})).toBe(false);

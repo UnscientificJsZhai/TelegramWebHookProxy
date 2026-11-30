@@ -18,20 +18,25 @@ export default function SettingsRecovery({snapshot}: { snapshot: VersionedSettin
     const fields = snapshot.recoveryFields ?? [];
     const [proxy, setProxy] = useState<ProxySettings | null>(snapshot.settings.proxy);
     const [baseUrl, setBaseUrl] = useState(snapshot.settings.ai?.openAiBaseUrl ?? '');
+    const savedOpenAiApiKey = snapshot.settings.ai?.openAiApiKey ?? '';
+    const [openAiApiKey, setOpenAiApiKey] = useState(savedOpenAiApiKey);
     const [accessControl, setAccessControl] = useState(snapshot.settings.accessControl ?? {enabled: true, rules: []});
     const [confirm, setConfirm] = useState(false);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const requestLock = useRef(false);
     const busy = saving || loading;
+    const repairingOpenAiBaseUrl = fields.includes('openAiBaseUrl');
+    const openAiApiKeyChanged = repairingOpenAiBaseUrl && openAiApiKey !== savedOpenAiApiKey;
     const invalid = (fields.includes('proxy') && !isValidRecoveryProxy(proxy)) ||
-        (fields.includes('openAiBaseUrl') && utf8Length(baseUrl) > 2048);
+        (repairingOpenAiBaseUrl && (utf8Length(baseUrl) > 2048 || utf8Length(openAiApiKey) > 512));
     const actions = [
         ...(fields.includes('accessControl') ? ['将访问限制替换为下方完整设置。标记文件会保留，删除后使用这些规则。'] : []),
         ...(fields.includes('httpToolSettings') ? ['禁用 HTTP 工具并清空原有目标，超时与并发恢复默认值。'] : []),
         ...(fields.includes('mcpServers') ? ['清空原有 MCP 服务器列表，修复后可重新添加。'] : []),
         ...(fields.includes('proxy') ? [proxy ? '将代理替换为下方填写的配置。' : '禁用代理并改为直接连接。'] : []),
-        ...(fields.includes('openAiBaseUrl') ? ['将 OpenAI 基础地址替换为下方填写的地址；留空使用官方地址。'] : []),
+        ...(repairingOpenAiBaseUrl ? ['将 OpenAI 基础地址替换为下方填写的地址。留空使用官方地址。'] : []),
+        ...(openAiApiKeyChanged ? [openAiApiKey ? '替换 OpenAI API 密钥。' : '清空已保存的 OpenAI API 密钥。'] : []),
     ];
 
     const repair = async () => {
@@ -41,7 +46,9 @@ export default function SettingsRecovery({snapshot}: { snapshot: VersionedSettin
         setError(null);
         try {
             if (fields.includes('accessControl')) await api.post('/access-control/check', cleanAccessControl(accessControl));
-            await update(buildSettingsRecoveryPatch(fields, proxy, baseUrl, cleanAccessControl(accessControl)), snapshot.etag);
+            await update(buildSettingsRecoveryPatch(
+                fields, proxy, baseUrl, cleanAccessControl(accessControl), openAiApiKeyChanged ? openAiApiKey : undefined,
+            ), snapshot.etag);
         } catch (failure) {
             setError(isSettingsConflict(failure)
                 ? '配置已更新，本次修复未生效。请重新读取配置后再次确认修复。'
@@ -61,6 +68,7 @@ export default function SettingsRecovery({snapshot}: { snapshot: VersionedSettin
             setAccessControl(next.settings.accessControl ?? {enabled: true, rules: []});
             setProxy(next.settings.proxy);
             setBaseUrl(next.settings.ai?.openAiBaseUrl ?? '');
+            setOpenAiApiKey(next.settings.ai?.openAiApiKey ?? '');
             setError(null);
         } catch {
             setError('读取配置失败，你的修改已保留。');
@@ -100,10 +108,16 @@ export default function SettingsRecovery({snapshot}: { snapshot: VersionedSettin
                              onChange={event => setProxy({...proxy, password: event.target.value || null})}/>
             </>}
         </Stack>}
-        {fields.includes('openAiBaseUrl') && <TextField label="OpenAI 基础地址" value={baseUrl} disabled={busy}
-                                                        helperText="填写有效的兼容服务基础地址；留空使用官方地址。"
-                                                        error={utf8Length(baseUrl) > 2048}
-                                                        onChange={event => setBaseUrl(event.target.value)}/>}
+        {repairingOpenAiBaseUrl && <Stack spacing={2}>
+            <TextField label="OpenAI 基础地址" value={baseUrl} disabled={busy}
+                       helperText="填写有效的兼容服务基础地址。留空使用官方地址。"
+                       error={utf8Length(baseUrl) > 2048}
+                       onChange={event => setBaseUrl(event.target.value)}/>
+            <SecretField label="OpenAI API 密钥" value={openAiApiKey} disabled={busy}
+                         helperText="更换连接目标时，请输入新密钥或清空已保存的密钥。"
+                         error={utf8Length(openAiApiKey) > 512}
+                         onChange={event => setOpenAiApiKey(event.target.value)}/>
+        </Stack>}
         {!snapshot.etag && <Alert severity="error">配置缺少版本信息，请重新读取后再修复。</Alert>}
         {error && <Alert severity="error">{error}</Alert>}
         <Stack direction="row" spacing={1}>

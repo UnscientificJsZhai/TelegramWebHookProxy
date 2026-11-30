@@ -15,7 +15,6 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.concurrent.withLock
 
-@Singleton
 /**
  * 持久化技能草稿及审批状态，并向 Agent 提供仅含已批准技能的读取接口。
  *
@@ -25,6 +24,7 @@ import kotlin.concurrent.withLock
  * 或重复标识属于不一致数据，会被隔离，不会提供给管理端或 Agent，也不能被后续写入覆盖。所有读取和后续写入
  * 均基于最后一次确认耐久的快照；替换已经可见但目录项耐久性未知时，不会发布新快照或事件。
  */
+@Singleton
 class SkillRepository private constructor(
     configFile: File,
     fileOperations: AtomicJsonFileOperations,

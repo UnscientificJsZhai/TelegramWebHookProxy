@@ -1,11 +1,14 @@
 package com.unscientificjszhai.tgp.service
 
+import com.unscientificjszhai.tgp.models.AISettings
 import com.unscientificjszhai.tgp.models.AppSettings
 import com.unscientificjszhai.tgp.models.GetUpdatesResponse
 import com.unscientificjszhai.tgp.models.ReplyParameters
+import com.unscientificjszhai.tgp.repository.PendingProactiveTelegramMessage
 import com.unscientificjszhai.tgp.repository.PendingTelegramReply
 import com.unscientificjszhai.tgp.repository.TelegramReplyDeliveryStage
 import com.unscientificjszhai.tgp.repository.UpdatesRepository
+import com.unscientificjszhai.tgp.repository.telegramTokenOutboxFingerprint
 import io.ktor.http.HttpStatusCode
 import io.mockk.*
 import kotlinx.coroutines.CompletableDeferred
@@ -23,6 +26,87 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 internal class MessagePollerOutboxRegressionTest : MessagePollerFacadeTestSupport() {
+    @Test
+    fun `accepted outbox deliveries are persisted when the response returns during shutdown`() = runBlocking {
+        for (proactive in listOf(true, false)) {
+            val file = tempDirectory.resolve("shutdown-outbox-$proactive.json")
+            val fixture = fixture(updatesOverride = UpdatesRepository(file))
+            val token = "100:token"
+            fixture.saveSettings(
+                AppSettings(telegramToken = token, ai = AISettings(agentEnabled = true, agentChatId = "123")),
+            )
+            if (proactive) {
+                assertTrue(
+                    fixture.updates.enqueueProactiveTelegramMessage(
+                        "100",
+                        PendingProactiveTelegramMessage("scheduled", "123", telegramTokenOutboxFingerprint(token), "reply"),
+                    ),
+                )
+            } else {
+                fixture.updates.completeAgentUpdate("100", 11, PendingTelegramReply(11, "123", "reply"))
+            }
+            coEvery { fixture.telegram.getUpdatesForToken(token, any(), any()) } returns GetUpdatesResponse(ok = true)
+            val sendStarted = CompletableDeferred<Unit>()
+            val releaseResponse = CompletableDeferred<Unit>()
+            coEvery { fixture.telegram.sendMessageForToken(token, "123", "reply", null) } coAnswers {
+                sendStarted.complete(Unit)
+                // 模拟底层已经收到完整成功响应，在停止取消发生后才返回响应快照。
+                withContext(NonCancellable) { releaseResponse.await() }
+                TelegramApiResponse(HttpStatusCode.OK, """{"ok":true}""")
+            }
+
+            fixture.poller.start()
+            withTestCleanup(cleanup = {
+                releaseResponse.complete(Unit)
+                fixture.poller.closeAndJoin()
+            }) {
+                withTimeout(5.seconds) { sendStarted.await() }
+                fixture.poller.requestStop()
+                releaseResponse.complete(Unit)
+                withTimeout(5.seconds) { fixture.poller.awaitStopped() }
+
+                val reloaded = UpdatesRepository(file)
+                assertTrue(reloaded.getPendingProactiveMessages("100").isEmpty())
+                assertTrue(reloaded.getPendingTelegramReplies("100").isEmpty())
+                coVerify(exactly = 1) { fixture.telegram.sendMessageForToken(token, "123", "reply", null) }
+            }
+        }
+    }
+
+    @Test
+    fun `late outbox acceptance cannot remove a pending reply after token rotation during shutdown`() = runBlocking {
+        val file = tempDirectory.resolve("shutdown-rotated-outbox.json")
+        val fixture = fixture(updatesOverride = UpdatesRepository(file))
+        val sendStarted = CompletableDeferred<Unit>()
+        val releaseResponse = CompletableDeferred<Unit>()
+        fixture.updates.completeAgentUpdate("100", 11, PendingTelegramReply(11, "123", "reply"))
+        fixture.saveSettings(AppSettings(telegramToken = "100:old"))
+        coEvery { fixture.telegram.getUpdatesForToken("100:old", 12, 30) } returns GetUpdatesResponse(ok = true)
+        coEvery { fixture.telegram.sendMessageForToken("100:old", "123", "reply", null) } coAnswers {
+            sendStarted.complete(Unit)
+            withContext(NonCancellable) { releaseResponse.await() }
+            TelegramApiResponse(HttpStatusCode.OK, """{"ok":true}""")
+        }
+
+        fixture.poller.start()
+        withTestCleanup(cleanup = {
+            releaseResponse.complete(Unit)
+            fixture.poller.closeAndJoin()
+        }) {
+            withTimeout(5.seconds) { sendStarted.await() }
+            fixture.poller.requestStop()
+            fixture.saveSettings(AppSettings(telegramToken = "100:new"))
+            releaseResponse.complete(Unit)
+            withTimeout(5.seconds) { fixture.poller.awaitStopped() }
+
+            val pending = UpdatesRepository(file).getPendingTelegramReplies("100").single()
+            assertEquals(11L, pending.updateId)
+            assertEquals(0, pending.nextPartIndex)
+            coVerify(exactly = 1) { fixture.telegram.sendMessageForToken("100:old", "123", "reply", null) }
+            coVerify(exactly = 0) { fixture.telegram.sendMessageForToken("100:new", any(), any(), any()) }
+        }
+    }
+
     @Test
     fun `late old token outbox success is retained for replacement token`() = runBlocking {
         val fixture = fixture()

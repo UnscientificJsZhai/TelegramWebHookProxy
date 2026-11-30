@@ -182,8 +182,12 @@ internal class TelegramRichOutboxTest : MessagePollerFacadeTestSupport() {
         fixture.saveSettings(AppSettings(telegramToken = "100:token"))
         coEvery { fixture.telegram.getUpdatesForToken("100:token", 12, 30) } returns GetUpdatesResponse(ok = true)
         val attempts = AtomicInteger()
-        val failures =
-            listOf(HttpStatusCode.TooManyRequests, HttpStatusCode.ServiceUnavailable, HttpStatusCode.RequestTimeout)
+        val failures = listOf(
+            TelegramApiResponse(HttpStatusCode.TooManyRequests, """{"ok":false}"""),
+            TelegramApiResponse(HttpStatusCode.ServiceUnavailable, """{"ok":false}"""),
+            TelegramApiResponse(HttpStatusCode.RequestTimeout, """{"ok":false}"""),
+            TelegramApiResponse(HttpStatusCode.OK, """{"ok":"true"}"""),
+        )
         coEvery {
             fixture.telegram.sendRichMessageForToken(
                 "100:token",
@@ -197,8 +201,8 @@ internal class TelegramRichOutboxTest : MessagePollerFacadeTestSupport() {
             assertEquals(0, pending.nextPartIndex)
             assertTrue(pending.deliveryAttempts > 0, "发请求前已持久化次数")
             when (val attempt = attempts.getAndIncrement()) {
-                in failures.indices -> TelegramApiResponse(failures[attempt], """{"ok":false}""")
-                3 -> throw IOException("unknown network outcome")
+                in failures.indices -> failures[attempt]
+                failures.size -> throw IOException("unknown network outcome")
                 else -> accepted
             }
         }
@@ -207,7 +211,7 @@ internal class TelegramRichOutboxTest : MessagePollerFacadeTestSupport() {
             fixture.poller.closeAndJoin()
         }) {
             eventually(10.seconds) { assertTrue(fixture.updates.getPendingTelegramReplies("100").isEmpty()) }
-            assertEquals(5, attempts.get())
+            assertEquals(failures.size + 2, attempts.get())
             coVerify(exactly = 0) { fixture.telegram.sendMessageForToken(any(), any(), any(), any()) }
         }
     }

@@ -329,8 +329,8 @@ internal class TelegramReplyOutboxWorker(
             return OutboxDelivery.RETRY
         }
 
-        val removed = try {
-            runtime.saveForCurrent(session) {
+        val advanced = try {
+            runtime.acknowledgeOutboxDelivery(session) {
                 updatesRepository.advancePendingTelegramReplyDelivery(session.botId, reply)
             }
         } catch (e: CancellationException) {
@@ -343,7 +343,7 @@ internal class TelegramReplyOutboxWorker(
             )
             false
         }
-        return if (removed) OutboxDelivery.DELIVERED else OutboxDelivery.RETRY
+        return if (advanced) OutboxDelivery.DELIVERED else OutboxDelivery.RETRY
     }
 
     private fun isProactiveMessageAuthorized(
@@ -542,7 +542,7 @@ internal class TelegramReplyOutboxWorker(
         }
 
         val advanced = try {
-            runtime.saveForCurrent(session) {
+            runtime.acknowledgeOutboxDelivery(session) {
                 updatesRepository.advancePendingProactiveMessageDelivery(session.botId, message)
             }
         } catch (e: CancellationException) {

@@ -16,7 +16,7 @@ private fun TelegramApiResponse.resultObject(): JsonObject? = try {
 }
 
 internal fun TelegramApiResponse.isTelegramAccepted(): Boolean =
-    status.isSuccess() && (resultObject()?.get("ok") as? JsonPrimitive)?.booleanOrNull == true
+    status.isSuccess() && resultObject()?.get("ok") == JsonPrimitive(true)
 
 /** 非 429 返回 null；缺失或异常 retry_after 使用一秒本地退避。 */
 internal fun TelegramApiResponse.rateLimitRetryAfterSeconds(): Long? {

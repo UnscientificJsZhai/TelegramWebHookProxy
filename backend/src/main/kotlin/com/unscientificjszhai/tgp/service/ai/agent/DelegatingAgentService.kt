@@ -11,9 +11,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.sync.Semaphore
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -167,10 +166,9 @@ class DelegatingAgentService @Inject internal constructor(
         get() = recoveryController.availability
 
     init {
-        var skillsVersion = 0L
         settingsJob = combine(
             settingsChangeCoordinator.settingsUpdateFlow,
-            skillRepository.skillsUpdateEvent.onStart { emit(Unit) }.map { skillsVersion++ },
+            skillRepository.skillsUpdateEvent.runningFold(0L) { version, _ -> version + 1 },
         ) { settingsUpdate, version -> settingsUpdate to version }
             .onEach { (settingsUpdate, version) -> submitLifecycleTarget(settingsUpdate, version) }
             .launchIn(parentScope)
