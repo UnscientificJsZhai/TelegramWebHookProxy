@@ -1656,6 +1656,7 @@ class APIModuleTest {
                     provider = AIProvider.OPENAI,
                     geminiApiKey = "real-gemini-key",
                     openAiApiKey = "real-openai-key",
+                    openAiBaseUrl = "https://gateway.example.com/v1",
                     selectedModel = "gpt-4.1",
                     mcpServers = listOf(
                         MCPServerConfig(
@@ -1698,7 +1699,7 @@ class APIModuleTest {
             assertEquals(HttpStatusCode.OK, chatUpdateResponse.status)
             assertWireBodyContainsNoSecrets(chatUpdateResponse.bodyAsText())
 
-            // 使用脱敏占位符修改 Base URL、代理端口与 MCP URL（含大小写不敏感请求头匹配），真实密钥与已选模型均无损保留
+            // 使用脱敏占位符在同源路径内修改 Base URL 与 MCP URL（含大小写不敏感请求头匹配），且保持代理目标不变时，真实密钥与已选模型均无损保留
             val patchResponse = client.patch("/api/settings") {
                 header(HttpHeaders.IfMatch, assertNotNull(chatUpdateResponse.headers[HttpHeaders.ETag]))
                 contentType(ContentType.Application.Json)
@@ -1706,11 +1707,11 @@ class APIModuleTest {
                     """
                     {
                       "telegramToken":"$REDACTED_SECRET_VALUE",
-                      "proxy":{"port":8081,"password":"$REDACTED_SECRET_VALUE"},
+                      "proxy":{"host":"PROXY.EXAMPLE.COM","port":8080,"password":"$REDACTED_SECRET_VALUE"},
                       "ai":{
                         "geminiApiKey":"$REDACTED_SECRET_VALUE",
                         "openAiApiKey":"$REDACTED_SECRET_VALUE",
-                        "openAiBaseUrl":"https://gateway.example.com/v1",
+                        "openAiBaseUrl":"https://gateway.example.com/v2",
                         "mcpServers":[
                           {"name":"ops","url":"https://mcp.example.com/v2","headers":{"authorization":"$REDACTED_SECRET_VALUE"}}
                         ]
@@ -1724,10 +1725,11 @@ class APIModuleTest {
 
             val afterPatch = repository.settingsFlow.value
             assertEquals("100:real-bot-token", afterPatch.telegramToken)
-            assertEquals(8081, afterPatch.proxy?.port)
+            assertEquals(8080, afterPatch.proxy?.port)
             assertEquals("real-proxy-pass", afterPatch.proxy?.password)
             assertEquals("real-gemini-key", afterPatch.ai?.geminiApiKey)
             assertEquals("real-openai-key", afterPatch.ai?.openAiApiKey)
+            assertEquals("https://gateway.example.com/v2", afterPatch.ai?.openAiBaseUrl)
             assertEquals("gpt-4.1", afterPatch.ai?.selectedModel)
             assertEquals(
                 mapOf("authorization" to "Bearer real-mcp-secret"),
@@ -1793,6 +1795,83 @@ class APIModuleTest {
 
             assertEquals(initial, repository.settingsFlow.value)
             assertEquals(originalDiskContent, configFile.readText())
+        }
+
+    @Test
+    fun `settings API rejects redacted placeholder when credential target changes`() =
+        withTestApi { repository, _, configFile ->
+            val initial = AppSettings(
+                telegramToken = "100:real-bot-token",
+                proxy = ProxySettings("proxy.example.com", 8080, ProxyType.HTTP, "alice", "real-proxy-pass"),
+                ai = AISettings(
+                    provider = AIProvider.OPENAI,
+                    openAiApiKey = "real-openai-key",
+                    openAiBaseUrl = "",
+                    mcpServers = listOf(
+                        MCPServerConfig(
+                            name = "ops",
+                            url = "https://mcp.example.com/v1",
+                            headers = mapOf("Authorization" to "Bearer real-mcp-secret"),
+                        ),
+                    ),
+                ),
+            )
+            repository.replaceSettingsForTest(initial)
+            val originalDiskContent = configFile.readText()
+            val revision = currentSettingsETag()
+
+            val crossTargetPatches = listOf(
+                // 更换代理主机、端口、协议或用户名时均不可复用旧密码
+                """{"proxy":{"host":"evil-proxy.example.com","password":"$REDACTED_SECRET_VALUE"}}""",
+                """{"proxy":{"port":8081,"password":"$REDACTED_SECRET_VALUE"}}""",
+                """{"proxy":{"type":"SOCKS5","password":"$REDACTED_SECRET_VALUE"}}""",
+                """{"proxy":{"username":"bob","password":"$REDACTED_SECRET_VALUE"}}""",
+                // 更换 OpenAI 目标域名、端口或协议时均不可复用旧密钥
+                """{"ai":{"openAiBaseUrl":"https://evil.example.com/v1","openAiApiKey":"$REDACTED_SECRET_VALUE"}}""",
+                """{"ai":{"openAiBaseUrl":"http://api.openai.com/v1","openAiApiKey":"$REDACTED_SECRET_VALUE"}}""",
+                """{"ai":{"openAiBaseUrl":"https://api.openai.com:8443/v1","openAiApiKey":"$REDACTED_SECRET_VALUE"}}""",
+                // 同名 MCP 服务器更换域名、端口或协议时不可复用旧请求头
+                """{"ai":{"mcpServers":[{"name":"ops","url":"https://evil-mcp.example.com/v1","headers":{"Authorization":"$REDACTED_SECRET_VALUE"}}]}}""",
+                """{"ai":{"mcpServers":[{"name":"ops","url":"https://mcp.example.com:8443/v1","headers":{"Authorization":"$REDACTED_SECRET_VALUE"}}]}}""",
+                """{"ai":{"mcpServers":[{"name":"ops","url":"http://mcp.example.com/v1","headers":{"Authorization":"$REDACTED_SECRET_VALUE"}}]}}""",
+            )
+            for (patch in crossTargetPatches) {
+                val response = client.patch("/api/settings") {
+                    header(HttpHeaders.IfMatch, revision)
+                    contentType(ContentType.Application.Json)
+                    setBody(patch)
+                }
+                assertEquals(HttpStatusCode.BadRequest, response.status, patch)
+            }
+            assertEquals(initial, repository.settingsFlow.value)
+            assertEquals(originalDiskContent, configFile.readText())
+
+            // 显式提供新凭据（或清空凭据）后，跨目标变更是允许的
+            val explicitNewCreds = client.patch("/api/settings") {
+                header(HttpHeaders.IfMatch, revision)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """
+                    {
+                      "proxy":{"host":"new-proxy.example.com","port":9090,"password":"new-proxy-pass"},
+                      "ai":{
+                        "openAiBaseUrl":"https://new-gateway.example.com/v1",
+                        "openAiApiKey":"new-openai-key",
+                        "mcpServers":[
+                          {"name":"ops","url":"https://new-mcp.example.com/v1","headers":{"Authorization":"Bearer new-mcp-secret"}}
+                        ]
+                      }
+                    }
+                    """.trimIndent(),
+                )
+            }
+            assertEquals(HttpStatusCode.OK, explicitNewCreds.status)
+            assertEquals("new-proxy-pass", repository.settingsFlow.value.proxy?.password)
+            assertEquals("new-openai-key", repository.settingsFlow.value.ai?.openAiApiKey)
+            assertEquals(
+                mapOf("Authorization" to "Bearer new-mcp-secret"),
+                repository.settingsFlow.value.ai?.mcpServers?.single()?.headers,
+            )
         }
 
     @Test

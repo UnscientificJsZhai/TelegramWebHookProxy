@@ -115,18 +115,36 @@ internal class TelegramReplyOutboxWorker(
         }
 
         val now = System.currentTimeMillis()
-        replies.firstOrNull { it.nextDeliveryAtEpochMillis <= now }?.let { pendingReply ->
+        // 同一聊天内保持队头顺序与退避期限：若某聊天的较早回复或主动消息处于退避期，
+        // 则阻止该聊天的后续回复与主动消息插队发出，同时允许其他无退避的聊天继续投递。
+        val blockedChatIds = HashSet<String>()
+        var earliestDeadline: Long? = null
+        for (pendingReply in replies) {
+            if (pendingReply.chatId in blockedChatIds) {
+                continue
+            }
+            if (pendingReply.nextDeliveryAtEpochMillis > now) {
+                blockedChatIds.add(pendingReply.chatId)
+                earliestDeadline = minOf(earliestDeadline ?: Long.MAX_VALUE, pendingReply.nextDeliveryAtEpochMillis)
+                continue
+            }
             return deliverPendingReply(session, pendingReply)
         }
-        proactiveMessages.firstOrNull { it.nextDeliveryAtEpochMillis <= now }?.let { pendingMessage ->
+        for (pendingMessage in proactiveMessages) {
+            if (pendingMessage.chatId in blockedChatIds) {
+                continue
+            }
+            if (pendingMessage.nextDeliveryAtEpochMillis > now) {
+                blockedChatIds.add(pendingMessage.chatId)
+                earliestDeadline = minOf(earliestDeadline ?: Long.MAX_VALUE, pendingMessage.nextDeliveryAtEpochMillis)
+                continue
+            }
             return deliverProactiveMessage(session, pendingMessage)
         }
         if (replies.isEmpty() && proactiveMessages.isEmpty()) {
             return if (runtime.isCurrent(session)) OutboxDelivery.EMPTY else OutboxDelivery.RETRY
         }
-        val earliestDeadline =
-            (replies.map { it.nextDeliveryAtEpochMillis } + proactiveMessages.map { it.nextDeliveryAtEpochMillis }).min()
-        return OutboxDelivery.DEFERRED(earliestDeadline)
+        return OutboxDelivery.DEFERRED(earliestDeadline ?: now)
     }
 
     /**

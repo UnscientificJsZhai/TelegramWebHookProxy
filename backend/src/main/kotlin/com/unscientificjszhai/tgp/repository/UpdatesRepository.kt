@@ -41,6 +41,12 @@ internal const val MAX_DISCOVERED_CHATS = 256
 /** 单个 Telegram bot 最多保留的待投递主动消息数。 */
 internal const val MAX_PENDING_PROACTIVE_MESSAGES_PER_BOT = 128
 
+/** 所有 Telegram bot 合计待投递主动消息的最大 UTF-8 JSON 字节预算，避免积压挤占轮询与 Agent 状态空间。 */
+internal const val MAX_PENDING_PROACTIVE_MESSAGES_UTF8_BYTES = 1024 * 1024
+
+/** 主动消息入队时必须为普通轮询、Agent 账本与被动回复保留的最小剩余空间。 */
+internal const val MIN_RESERVED_UPDATES_BYTES_FOR_POLLING = 1024 * 1024
+
 /** 单条主动消息唯一标识允许的最大字符长度。 */
 internal const val MAX_PROACTIVE_MESSAGE_ID_LENGTH = 128
 
@@ -362,30 +368,82 @@ class UpdatesRepository private constructor(
 
     /** AI 等待期间耐久接收更新；只在落盘后才能推进上游 offset。 */
     @Synchronized
-    internal fun receiveUpdates(botId: String, updates: List<Update>): UpdatesData = updateData(botId) { current ->
-        val freshUpdates = updates.filter { it.updateId > current.lastUpdateId }
-        val nextThroughId = (listOfNotNull(current.receivedThroughId) + freshUpdates.map { it.updateId }).maxOrNull()
-        val pending = if (freshUpdates.isEmpty()) {
-            current.receivedUpdates
+    internal fun receiveUpdates(botId: String, updates: List<Update>): UpdatesData {
+        if (!botId.isValidBotId()) {
+            return UpdatesData()
+        }
+        migrateLegacyDataIfNeeded(botId)
+        val existing = state.bots[botId] ?: UpdatesData()
+        // 快速跳过已全部入库或已确认的批次，避免等待 AI 期间控制轮询反复触发全量归一化与 JSON 序列化。
+        if (isReceivedBatchAlreadyRecorded(existing, updates)) {
+            return existing
+        }
+        return updateData(botId) { current ->
+            val freshUpdates = updates.filter { it.updateId > current.lastUpdateId }
+            val nextThroughId = (listOfNotNull(current.receivedThroughId) + freshUpdates.map { it.updateId }).maxOrNull()
+            val pending = if (freshUpdates.isEmpty()) {
+                current.receivedUpdates
+            } else {
+                (current.receivedUpdates + freshUpdates).distinctBy { it.updateId }.sortedBy { it.updateId }
+            }
+            if (pending == current.receivedUpdates && nextThroughId == current.receivedThroughId) {
+                return@updateData current
+            }
+            require(pending.size <= 1024) { "Telegram received update queue exceeds its bound." }
+            require(
+                ConfigJson.encodeToString(kotlinx.serialization.builtins.ListSerializer(Update.serializer()), pending)
+                    .toByteArray(StandardCharsets.UTF_8).size <= 512 * 1024
+            ) { "Telegram received update queue exceeds its byte budget." }
+            val candidate = state.copy(bots = state.bots + (botId to current.copy(receivedUpdates = pending)))
+            require(serializedSize(candidate) <= ResourceLimits.UPDATES_BYTES - MIN_RESERVED_UPDATES_BYTES_FOR_POLLING) {
+                "Telegram received update queue must reserve space for journal and outbox."
+            }
+            current.copy(
+                receivedUpdates = pending,
+                receivedThroughId = nextThroughId,
+            )
+        }
+    }
+
+    private fun isReceivedBatchAlreadyRecorded(current: UpdatesData, updates: List<Update>): Boolean {
+        // 若存在待清理的历史陈旧游标、过期接收项或已消费解锁记录，则走完整路径执行一次规范化清理。
+        val currentThroughId = current.receivedThroughId
+        if (currentThroughId != null && (currentThroughId <= current.lastUpdateId || current.receivedUpdates.isEmpty())) {
+            return false
+        }
+        if (current.receivedUpdates.any { it.updateId <= current.lastUpdateId }) {
+            return false
+        }
+        if (current.consumedAccessUnlockIds.any { it <= current.lastUpdateId }) {
+            return false
+        }
+        var maxFreshId = Long.MIN_VALUE
+        var hasFresh = false
+        val existingIds = if (current.receivedUpdates.isEmpty()) {
+            emptySet()
         } else {
-            (current.receivedUpdates + freshUpdates).distinctBy { it.updateId }.sortedBy { it.updateId }
+            current.receivedUpdates.mapTo(HashSet(current.receivedUpdates.size)) { it.updateId }
         }
-        if (pending == current.receivedUpdates && nextThroughId == current.receivedThroughId) {
-            return@updateData current
+        for (update in updates) {
+            if (update.updateId <= current.lastUpdateId) continue
+            hasFresh = true
+            if (update.updateId !in existingIds) return false
+            if (update.updateId > maxFreshId) maxFreshId = update.updateId
         }
-        require(pending.size <= 1024) { "Telegram received update queue exceeds its bound." }
-        require(
-            ConfigJson.encodeToString(kotlinx.serialization.builtins.ListSerializer(Update.serializer()), pending)
-                .toByteArray(StandardCharsets.UTF_8).size <= 512 * 1024
-        ) { "Telegram received update queue exceeds its byte budget." }
-        val candidate = state.copy(bots = state.bots + (botId to current.copy(receivedUpdates = pending)))
-        require(serializedSize(candidate) <= ResourceLimits.UPDATES_BYTES - 1024 * 1024) {
-            "Telegram received update queue must reserve space for journal and outbox."
+        if (!hasFresh) {
+            return true
         }
-        current.copy(
-            receivedUpdates = pending,
-            receivedThroughId = nextThroughId,
-        )
+        if (currentThroughId == null || maxFreshId > currentThroughId) {
+            return false
+        }
+        // 确保现有队列已严格按 updateId 升序，与完整路径的 sortedBy 结果一致。
+        val existing = current.receivedUpdates
+        for (index in 1 until existing.size) {
+            if (existing[index - 1].updateId >= existing[index].updateId) {
+                return false
+            }
+        }
+        return true
     }
 
     /** 先耐久消费控制更新，再执行文件操作；重放和重启不会再次应用同一条解锁命令。 */
@@ -1336,7 +1394,14 @@ class UpdatesRepository private constructor(
             "Pending proactive messages for bot $botId reached limit $MAX_PENDING_PROACTIVE_MESSAGES_PER_BOT."
         }
         val updated = current.copy(pendingProactiveMessages = current.pendingProactiveMessages + message)
-        saveState(state.copy(bots = state.bots + (botId to updated)))
+        val candidate = state.copy(bots = state.bots + (botId to updated))
+        check(proactiveMessagesFootprint(candidate) <= MAX_PENDING_PROACTIVE_MESSAGES_UTF8_BYTES) {
+            "Pending proactive messages across all bots exceeded global byte budget $MAX_PENDING_PROACTIVE_MESSAGES_UTF8_BYTES."
+        }
+        check(serializedSize(candidate) <= ResourceLimits.UPDATES_BYTES - MIN_RESERVED_UPDATES_BYTES_FOR_POLLING) {
+            "Pending proactive messages must reserve space for polling, journal, and reply outbox."
+        }
+        saveState(candidate)
         return true
     }
 
@@ -1879,8 +1944,26 @@ class UpdatesRepository private constructor(
         ).toByteArray(StandardCharsets.UTF_8).size
     }
 
+    private fun proactiveMessagesFootprint(snapshot: BotUpdatesData): Int {
+        val proactiveByBot = snapshot.bots
+            .asSequence()
+            .filter { (_, data) -> data.pendingProactiveMessages.isNotEmpty() }
+            .associateTo(LinkedHashMap()) { (botId, data) -> botId to data.pendingProactiveMessages }
+        if (proactiveByBot.isEmpty()) {
+            return 0
+        }
+        return ConfigJson.encodeToString(
+            ProactiveOutboxBudgetData(bots = proactiveByBot),
+        ).toByteArray(StandardCharsets.UTF_8).size
+    }
+
     private fun serializedSize(snapshot: BotUpdatesData): Int =
         ConfigJson.encodeToString(snapshot).toByteArray(StandardCharsets.UTF_8).size
+
+    @Serializable
+    private data class ProactiveOutboxBudgetData(
+        val bots: Map<String, List<PendingProactiveTelegramMessage>>,
+    )
 
     private data class StoredChat(
         val botId: String,

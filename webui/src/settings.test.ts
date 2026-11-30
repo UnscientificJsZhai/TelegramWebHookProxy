@@ -93,4 +93,3 @@ describe('敏感凭据脱敏占位符判定', () => {
         expect(isRedactedSecret(undefined)).toBe(false);
     });
 });
-

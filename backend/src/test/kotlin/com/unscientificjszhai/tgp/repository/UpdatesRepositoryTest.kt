@@ -1,10 +1,14 @@
 package com.unscientificjszhai.tgp.repository
 
+import com.unscientificjszhai.tgp.models.Chat
 import com.unscientificjszhai.tgp.models.ChatInfo
+import com.unscientificjszhai.tgp.models.Message
 import com.unscientificjszhai.tgp.models.ReplyParameters
+import com.unscientificjszhai.tgp.models.Update
 import com.unscientificjszhai.tgp.utils.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -1517,5 +1521,94 @@ class UpdatesRepositoryTest {
         assertTrue(repository.removePendingProactiveMessage("100", "sched-2"))
         assertFalse(repository.removePendingProactiveMessage("100", "sched-2"))
     }
-}
 
+    @Test
+    fun `proactive message enqueue enforces global byte budget and preserves polling capacity across bots`() {
+        val dir = Files.createTempDirectory("updates-proactive-budget-test").toFile()
+        val file = File(dir, "updates.json")
+        val repository = UpdatesRepository(file)
+        val tokenFpA = telegramTokenOutboxFingerprint("100:token-a")
+        val largeReport = "r".repeat(60 * 1024)
+
+        var enqueuedCount = 0
+        var rejectedByBudget = false
+        for (index in 1..40) {
+            try {
+                assertTrue(
+                    repository.enqueueProactiveTelegramMessage(
+                        botId = "100",
+                        message = PendingProactiveTelegramMessage(
+                            messageId = "sched-big-$index",
+                            chatId = "chat-a",
+                            tokenFingerprint = tokenFpA,
+                            text = largeReport,
+                        ),
+                    ),
+                )
+                enqueuedCount++
+            } catch (_: IllegalStateException) {
+                rejectedByBudget = true
+                break
+            }
+        }
+        assertTrue(enqueuedCount > 0, "在预算范围内应允许入队主动消息")
+        assertTrue(rejectedByBudget, "超过全局主动队列字节预算时应拒绝继续入队")
+
+        // 切换到 Bot B 后，普通轮询仍能顺利持久化新更新，不会被 Bot A 的主动队列挤占预算
+        val botBUpdate = Update(
+            updateId = 10L,
+            message = Message(
+                messageId = 100L,
+                chat = Chat(id = 42L, type = "private"),
+                text = "hello bot B",
+            ),
+        )
+        val botBState = repository.receiveUpdates("200", listOf(botBUpdate))
+        assertEquals(listOf(botBUpdate), botBState.receivedUpdates)
+        assertEquals(10L, botBState.receivedThroughId)
+    }
+
+    @Test
+    fun `receiveUpdates fast path skips redundant writes for already recorded batches`() {
+        val dir = Files.createTempDirectory("updates-receive-fast-path-test").toFile()
+        val file = File(dir, "updates.json")
+        var saveCount = 0
+        val repository = UpdatesRepository(file) { saveCount++ }
+
+        val batch = listOf(
+            Update(
+                updateId = 11L,
+                message = Message(
+                    messageId = 1L,
+                    chat = Chat(id = 42L, type = "private"),
+                    text = "first",
+                ),
+            ),
+            Update(
+                updateId = 12L,
+                message = Message(
+                    messageId = 2L,
+                    chat = Chat(id = 42L, type = "private"),
+                    text = "second",
+                ),
+            ),
+        )
+
+        val first = repository.receiveUpdates("100", batch)
+        assertEquals(1, saveCount)
+        assertEquals(12L, first.receivedThroughId)
+
+        // 等待 AI 期间重复传入同一批次时应命中快速路径，不触发写盘
+        val repeated = repository.receiveUpdates("100", batch)
+        assertEquals(1, saveCount)
+        assertEquals(first, repeated)
+
+        // 传入只包含已确认旧更新的批次同样应直接跳过
+        repository.saveLastUpdateId("100", 12L)
+        val savesAfterCommit = saveCount
+        val stale = repository.receiveUpdates("100", batch)
+        assertEquals(savesAfterCommit, saveCount)
+        assertEquals(12L, stale.lastUpdateId)
+        assertTrue(stale.receivedUpdates.isEmpty())
+    }
+}

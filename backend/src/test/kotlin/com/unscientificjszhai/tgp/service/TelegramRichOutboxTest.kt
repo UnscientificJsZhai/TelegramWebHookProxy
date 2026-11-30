@@ -400,4 +400,137 @@ internal class TelegramRichOutboxTest : MessagePollerFacadeTestSupport() {
             coVerify(exactly = 0) { chatChangeFixture.telegram.sendMessageForToken(any(), any(), any(), any()) }
         }
     }
+
+    @Test
+    fun `rate limited head reply blocks later replies and proactive messages for the same chat without blocking other chats`() =
+        runBlocking {
+            val f = fixture()
+            f.saveSettings(
+                AppSettings(
+                    telegramToken = "100:rate-order",
+                    ai = AISettings(agentEnabled = true, agentChatId = "123"),
+                ),
+            )
+            coEvery { f.telegram.getUpdatesForToken(any(), any(), any()) } returns GetUpdatesResponse(ok = true)
+
+            val part1 = "a".repeat(4096)
+            val part2 = "tail-after-429"
+            val sentOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val part2RateLimited = CompletableDeferred<Unit>()
+            val otherChatDelivered = CompletableDeferred<Unit>()
+            val allDelivered = CompletableDeferred<Unit>()
+            var part2Attempts = 0
+
+            coEvery { f.telegram.sendMessageForToken("100:rate-order", any(), any(), any()) } coAnswers {
+                val chatId = arg<String>(1)
+                val text = arg<String>(2)
+                when {
+                    chatId == "123" && text == part1 -> {
+                        sentOrder.add("chat123:r1-part1")
+                        accepted
+                    }
+
+                    chatId == "123" && text == part2 -> {
+                        part2Attempts++
+                        if (part2Attempts == 1) {
+                            sentOrder.add("chat123:r1-part2-429")
+                            part2RateLimited.complete(Unit)
+                            TelegramApiResponse(
+                                HttpStatusCode.TooManyRequests,
+                                """{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 1","parameters":{"retry_after":1}}""",
+                            )
+                        } else {
+                            sentOrder.add("chat123:r1-part2")
+                            accepted
+                        }
+                    }
+
+                    chatId == "456" && text == "other-chat" -> {
+                        sentOrder.add("chat456:r3")
+                        otherChatDelivered.complete(Unit)
+                        accepted
+                    }
+
+                    chatId == "123" && text == "later-reply" -> {
+                        sentOrder.add("chat123:r2")
+                        accepted
+                    }
+
+                    chatId == "123" && text == "later-proactive" -> {
+                        sentOrder.add("chat123:proactive")
+                        allDelivered.complete(Unit)
+                        accepted
+                    }
+
+                    else -> accepted
+                }
+            }
+
+            // 仅先入队 R1（两片），等第 2 片触发 429 退避后再入队同聊天的 R2、主动消息以及另一聊天的 R3
+            f.updates.updateData("100") { current ->
+                current.copy(
+                    lastUpdateId = 10L,
+                    pendingTelegramReplies = listOf(
+                        PendingTelegramReply(
+                            updateId = 10L,
+                            chatId = "123",
+                            text = part1 + part2,
+                        ),
+                    ),
+                )
+            }
+            f.poller.start()
+            withTestCleanup(cleanup = {
+                f.poller.closeAndJoin()
+            }) {
+                f.poller.signalOutboxForBot("100")
+                withTimeout(5.seconds) { part2RateLimited.await() }
+
+                // 在 R1 退避期间，向同一聊天 123 追加后续回复 R2 与主动消息，同时向另一聊天 456 追加回复 R3
+                f.updates.updateData("100") { current ->
+                    current.copy(
+                        lastUpdateId = 12L,
+                        pendingTelegramReplies = current.pendingTelegramReplies + listOf(
+                            PendingTelegramReply(updateId = 11L, chatId = "123", text = "later-reply"),
+                            PendingTelegramReply(updateId = 12L, chatId = "456", text = "other-chat"),
+                        ),
+                    )
+                }
+                assertTrue(
+                    f.updates.enqueueProactiveTelegramMessage(
+                        "100",
+                        PendingProactiveTelegramMessage(
+                            messageId = "proactive-after-429",
+                            chatId = "123",
+                            tokenFingerprint = telegramTokenOutboxFingerprint("100:rate-order"),
+                            text = "later-proactive",
+                        ),
+                    ),
+                )
+                // 入队信号立即唤醒 worker
+                f.poller.signalOutboxForBot("100")
+
+                // 另一聊天 456 的消息应立即投递，不被聊天 123 的退避阻塞
+                withTimeout(5.seconds) { otherChatDelivered.await() }
+                // 全部消息最终按严格顺序完成投递
+                withTimeout(10.seconds) { allDelivered.await() }
+                eventually(5.seconds) {
+                    assertTrue(f.updates.getPendingTelegramReplies("100").isEmpty())
+                    assertTrue(f.updates.getPendingProactiveMessages("100").isEmpty())
+                }
+
+                // 验证聊天 123 内部严格保持 r1-part1 -> r1-part2-429 -> r1-part2 -> r2 -> proactive，没有插队
+                val chat123Order = sentOrder.filter { it.startsWith("chat123:") }
+                assertEquals(
+                    listOf(
+                        "chat123:r1-part1",
+                        "chat123:r1-part2-429",
+                        "chat123:r1-part2",
+                        "chat123:r2",
+                        "chat123:proactive",
+                    ),
+                    chat123Order,
+                )
+            }
+        }
 }

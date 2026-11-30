@@ -91,4 +91,3 @@ export const shouldAcceptExternalAgentSnapshot = (state: ExternalAgentSnapshotSy
     !state.conflict &&
     !state.mcpEditing &&
     !state.skillEditing;
-
